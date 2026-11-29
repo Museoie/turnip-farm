@@ -78,12 +78,26 @@ const retention = async () => {
     })
     .catch((err) => console.error("idle-account deletion failed:", err));
 };
+// Timers cap at 2^31−1 ms (~24.8 days); anything larger is treated as 1 ms,
+// so a monthly RETENTION_INTERVAL_MS would fire retention every
+// millisecond. Declared here, before the parse call below, so the
+// module-level call does not hit the temporal dead zone.
+const MAX_TIMER_MS = 2_147_483_647;
 const retentionIntervalMs = parseRetentionIntervalMs(process.env.RETENTION_INTERVAL_MS);
 await retention();
-let retentionTimer: ReturnType<typeof setInterval> | undefined;
+// Reschedule with setTimeout after each run settles instead of setInterval:
+// a run longer than the interval must not overlap the next one — the next
+// tick would re-select the same idle accounts and revoke them twice.
+let retentionTimer: ReturnType<typeof setTimeout> | undefined;
 if (retentionIntervalMs > 0) {
-  retentionTimer = setInterval(retention, retentionIntervalMs);
-  retentionTimer.unref?.();
+  const scheduleNext = () => {
+    retentionTimer = setTimeout(async () => {
+      await retention();
+      scheduleNext();
+    }, retentionIntervalMs);
+    retentionTimer.unref?.();
+  };
+  scheduleNext();
   console.log(`retention jobs running every ${retentionIntervalMs}ms`);
 }
 
@@ -143,7 +157,7 @@ process.on("SIGTERM", async () => {
   if (stopping) return;
   stopping = true;
   console.log("turnip-farm shutting down");
-  if (retentionTimer) clearInterval(retentionTimer);
+  if (retentionTimer) clearTimeout(retentionTimer);
   stopIngest?.();
   await server.stop();
   await sql.end();
@@ -159,5 +173,5 @@ function parseIngestIntervalMs(raw: string | undefined): number {
 function parseRetentionIntervalMs(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 60 * 60 * 1000;
   const ms = Number(raw);
-  return Number.isInteger(ms) && ms >= 0 ? ms : 60 * 60 * 1000;
+  return Number.isInteger(ms) && ms >= 0 && ms <= MAX_TIMER_MS ? ms : 60 * 60 * 1000;
 }
