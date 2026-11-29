@@ -167,7 +167,7 @@ process.on("SIGTERM", async () => {
 function parseIngestIntervalMs(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 30_000;
   const ms = Number(raw);
-  return Number.isInteger(ms) && ms >= 0 ? ms : 30_000;
+  return Number.isInteger(ms) && ms >= 0 && ms <= MAX_TIMER_MS ? ms : 30_000;
 }
 
 function parseRetentionIntervalMs(raw: string | undefined): number {
