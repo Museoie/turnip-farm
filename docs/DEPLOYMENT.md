@@ -72,6 +72,7 @@ Keep them in a systemd `EnvironmentFile` (e.g.
 | `AUTH_BACKCHANNEL_URL`, `AUTH_AUDIENCE` | Optional: a private-network URL for the auth service, for the farm's server-to-server calls; and the farm's `aud` when the service name differs from the client id |
 | `PORT` | Optional; defaults to `3000` |
 | `INGEST_POLL_INTERVAL_MS` | Optional; ingest poll interval, defaults to `30000`. `0` disables the poller (e.g. when R2 event notifications drive ingest instead) |
+| `RETENTION_INTERVAL_MS` | Optional; retention interval, defaults to `3600000` (1 hour). `0` disables the repeat — the startup run still happens |
 | `CURRENT_DISCLOSURE_VERSION` | Optional; defaults to `3`. The contribution disclosure version an account must have agreed to (`POST /api/consent`) before contributing (`BACKEND_DESIGN.md` §7.3). Raise it only after the app release with the new wording is live: every account is then asked again on its next contribution |
 | `TRUSTED_PROXIES` | Optional; trusted proxy addresses and CIDRs, comma-separated (`src/config.ts` validates the entries, `src/index.ts` feeds them to the rate-limit client-address walk). Set it to the proxy's subnet when the service sits behind a proxy on a non-loopback network (e.g. the Docker/CD image path) — otherwise every client looks like the proxy's address. Harmless to omit behind Caddy on loopback (`BACKEND_DESIGN.md` §7.2) |
 
@@ -261,7 +262,7 @@ implements it:
 | Farm logs | systemd journal with `MaxRetentionSec=30day`, or file + `logrotate` keeping 30 days |
 | Caddy access logs | `logrotate`, 30 days max (§6) |
 
-Plus the in-app jobs that need no ops work (hourly, in process):
+Plus the in-app jobs that need no ops work (every `RETENTION_INTERVAL_MS`, in process):
 reports are deleted 30 days after filing, and accounts idle for 24
 months are deleted with their attributed contributions
 (`BACKEND_DESIGN.md` §1.2.17). `source_attribution` itself is kept

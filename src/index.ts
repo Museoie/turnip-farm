@@ -64,10 +64,10 @@ const refreshTokenKey = await importRefreshTokenKey(config.apple.refreshTokenKey
 const revokeRefreshToken = createAppleRevoker({ credentials: appleCredentials });
 const candidateKey = await deriveCandidateKey(config.apple.refreshTokenKey);
 
-// Retention jobs (§1.2.17, §4), at startup and hourly: the report purge
-// (and the 30-day attribution purge for accounts that only agreed to the
-// 30-day disclosure), then the 24-month idle-account deletion. Failures are
-// logged, never fatal; the next run retries.
+// Retention jobs (§1.2.17, §4), at startup and every RETENTION_INTERVAL_MS
+// (default hourly): the report purge (and the 30-day attribution purge for
+// accounts that only agreed to the 30-day disclosure), then the 24-month
+// idle-account deletion. Failures are logged, never fatal; the next run retries.
 const retention = async () => {
   await purgeExpiredAttribution(sql).catch((err) => console.error("retention purge failed:", err));
   await purgeExpiredAdminSessions(sql).catch((err) => console.error("admin session purge failed:", err));
@@ -78,9 +78,14 @@ const retention = async () => {
     })
     .catch((err) => console.error("idle-account deletion failed:", err));
 };
+const retentionIntervalMs = parseRetentionIntervalMs(process.env.RETENTION_INTERVAL_MS);
 await retention();
-const retentionTimer = setInterval(retention, 60 * 60 * 1000);
-retentionTimer.unref?.();
+let retentionTimer: ReturnType<typeof setInterval> | undefined;
+if (retentionIntervalMs > 0) {
+  retentionTimer = setInterval(retention, retentionIntervalMs);
+  retentionTimer.unref?.();
+  console.log(`retention jobs running every ${retentionIntervalMs}ms`);
+}
 
 // The built web client lives next to the server bundle (build/client).
 // Run from source there is no build, so the API runs without file serving
@@ -138,7 +143,7 @@ process.on("SIGTERM", async () => {
   if (stopping) return;
   stopping = true;
   console.log("turnip-farm shutting down");
-  clearInterval(retentionTimer);
+  if (retentionTimer) clearInterval(retentionTimer);
   stopIngest?.();
   await server.stop();
   await sql.end();
@@ -149,4 +154,10 @@ function parseIngestIntervalMs(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 30_000;
   const ms = Number(raw);
   return Number.isInteger(ms) && ms >= 0 ? ms : 30_000;
+}
+
+function parseRetentionIntervalMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 60 * 60 * 1000;
+  const ms = Number(raw);
+  return Number.isInteger(ms) && ms >= 0 ? ms : 60 * 60 * 1000;
 }

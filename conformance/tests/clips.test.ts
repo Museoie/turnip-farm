@@ -498,5 +498,41 @@ describe("clips", () => {
       expect(cleared.status).toBe(200);
       expect(await stack.db.query(`SELECT 1 FROM labels WHERE clip_id = $1`, [clipId])).toHaveLength(0);
     });
+
+    test("concurrent label replaces are consistent: every request answers, the stored set is a subset of what was submitted", async () => {
+      const { client, key, clipId } = await setupClip();
+      const names = ["cork", "gainer", "hook", "scoot", "cartfull"];
+      // One distinct single label per request, so no two replaces insert
+      // the same (clip_id, trick_name): the unique index cannot fire.
+      // Which replace lands last is racy, so the transcript comparison
+      // skips these exchanges (noCompare) and the assertion is on the
+      // outcome, not on which set won.
+      const results = await Promise.all(
+        names.map((name) =>
+          client.post(`/clips/${clipId}/labels`, { source_key: key, labels: [{ name, origin: "typed" }] }, { noCompare: true }),
+        ),
+      );
+      for (const [i, result] of results.entries()) {
+        expect(result.status).toBe(200);
+        expect(result.body).toEqual({
+          clip_id: clipId,
+          labels: [{ name: names[i], origin: "typed" }],
+          taxonomy_version: 1,
+        });
+      }
+      // A replace is DELETE + INSERT with no clip-row lock, so a replace
+      // whose DELETE lands after another's INSERT drops that label: the
+      // stored set is whichever inserts survived the last DELETE — a
+      // non-empty subset of the submitted names, never a duplicate, never
+      // a label nobody sent.
+      const rows = await stack.db.query<{ trick_name: string }>(
+        `SELECT trick_name FROM labels WHERE clip_id = $1 ORDER BY trick_name`,
+        [clipId],
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.length).toBeLessThanOrEqual(names.length);
+      expect(new Set(rows.map((r) => r.trick_name)).size).toBe(rows.length);
+      for (const row of rows) expect(names).toContain(row.trick_name);
+    });
   });
 });

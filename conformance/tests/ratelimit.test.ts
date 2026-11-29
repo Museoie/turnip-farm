@@ -90,6 +90,23 @@ describe("rate limits", () => {
     expect(elsewhere.status).toBe(200);
   });
 
+  test("one public-GET bucket hit in parallel: exactly 30 pass, the rest are 429", async () => {
+    const address = nextAddress();
+    const get = () =>
+      stack.anonymous().get("//api/taxonomy/current", { headers: { "X-Forwarded-For": address }, noCompare: true });
+    // Which of the 35 the server answers first is racy, so the transcript
+    // comparison skips all of them (noCompare): the assertion is on the
+    // outcome counts, not on which requests were refused. The burst is far
+    // shorter than the 2 s a token takes to refill, so exactly the 30-token
+    // allowance can pass.
+    const results = await Promise.all(Array.from({ length: 35 }, () => get()));
+    const ok = results.filter((r) => r.status === 200);
+    const refused = results.filter((r) => r.status === 429);
+    expect(ok).toHaveLength(30);
+    expect(refused).toHaveLength(5);
+    for (const result of refused) rateLimited(result);
+  });
+
   test("admin 60/min per IP refuses the 61st, then a token refills within a few seconds", async () => {
     const { client } = await seedAdminSession(adminStack, {});
     const address = nextAddress();

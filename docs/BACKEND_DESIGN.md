@@ -150,7 +150,7 @@ Two departures from the master plan's label draft follow from this:
     the user (`DELETE /api/account`), by Apple's `account-deleted`
     notification, or by the farm after 24 months without activity
     (`users.last_active_at`, set at sign-in and, at most hourly, by
-    authenticated requests). An hourly job deletes idle accounts
+    authenticated requests). A retention job deletes idle accounts
     through the same steps as `DELETE /api/account` (§7.3), so their
     attributed sources go with them. Every one of those deletions is
     full: the account and every contribution attributed to it, with
@@ -293,7 +293,7 @@ Two departures from the master plan's label draft follow from this:
       v1"`), so the maintainer can count distinct accounts per name and
       one account counts once;
     - a row is deleted 30 days after the account first submitted the name
-      (the hourly retention purge, §4), and with the account (§7.3);
+      (the retention purge, §4), and with the account (§7.3);
     - the maintainer reviews candidates with `bun run labels:candidates`
       and promotes one with `bun run labels:promote <name> [<canonical>]`,
       which adds the name to `label_taxonomy` at a new version and drops
@@ -478,7 +478,7 @@ CREATE TABLE admin_sessions (
   -- The last successful check; requests ride out an auth outage for an hour.
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   expires_at    TIMESTAMPTZ NOT NULL
-  -- 12 hours after sign-in; expired rows go with the hourly retention jobs.
+  -- 12 hours after sign-in; expired rows go with the retention jobs.
 );
 CREATE INDEX admin_sessions_auth_sid_idx ON admin_sessions (auth_sid);
 CREATE INDEX admin_sessions_auth_sub_idx ON admin_sessions (auth_sub);
@@ -830,7 +830,7 @@ ON CONFLICT (source_id) DO UPDATE SET
 ```
 
 The row lasts until the account is deleted (§1.2.17). The farm process
-runs its retention jobs at startup and hourly (`src/contrib/purge.ts`,
+runs its retention jobs at startup and every `RETENTION_INTERVAL_MS` (default hourly) (`src/contrib/purge.ts`,
 `src/auth/account.ts`). Reports are deleted 30 days after they are
 filed, and so is the attribution of accounts that only ever agreed to
 the 30-day disclosure (versions before 3):
@@ -1450,7 +1450,7 @@ finishes the job:
    cascade.
 
 Response `204`. A retry after success gets `401` (the session is gone).
-The hourly idle-account job runs the same three steps for accounts idle
+The idle-account job runs the same three steps for accounts idle
 for 24 months (§1.2.17, §4), and so does the `account-deleted`
 notification (steps 2 and 3).
 

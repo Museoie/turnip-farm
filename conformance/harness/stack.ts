@@ -10,7 +10,8 @@
  * The server does not migrate its own schema, so each stack creates a
  * fresh database and runs `dbmate migrate` against it before starting.
  * The ingest poller is off by default (INGEST_POLL_INTERVAL_MS=0);
- * ingest tests pass a short interval.
+ * ingest tests pass a short interval. Retention repeats hourly by
+ * default; retention tests pass a short RETENTION_INTERVAL_MS the same way.
  */
 import {
   ADMIN_CLIENT_ID,
@@ -50,6 +51,8 @@ export interface StackOptions {
   beforeStart?: (stack: Stack) => Promise<void> | void;
   /** Ingest poll interval in ms; default 0 (poller off). */
   ingestIntervalMs?: number;
+  /** Retention repeat interval in ms; default the server's hourly default. */
+  retentionIntervalMs?: number;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -173,6 +176,7 @@ export class Stack {
       CLIENT_DIR,
     };
     if (options.ingestIntervalMs !== undefined) env.INGEST_POLL_INTERVAL_MS = String(options.ingestIntervalMs);
+    if (options.retentionIntervalMs !== undefined) env.RETENTION_INTERVAL_MS = String(options.retentionIntervalMs);
     if (options.admin) {
       Object.assign(
         env,

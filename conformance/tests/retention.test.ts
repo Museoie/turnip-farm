@@ -30,6 +30,28 @@ describe("retention", () => {
     }
   });
 
+  test("retention runs again on the interval, not just at startup", async () => {
+    const userId = randomSub();
+    const stack = await startStack({ retentionIntervalMs: 100 });
+    try {
+      // Seeded after the server is up, so the startup purge cannot have
+      // removed it: only a repeat retention run on the interval can.
+      await stack.db.query(`INSERT INTO users (id) VALUES ($1)`, [userId]);
+      await stack.db.query(
+        `INSERT INTO reports (reporter_user_id, target_type, target_id, reason, created_at) VALUES
+           ($1, 'source', $2, 'old', now() - interval '31 days')`,
+        [userId, await videoId(`retention-repeat-${userId}`)],
+      );
+      expect(await count(stack, "reports")).toBe(1);
+      await stack.waitFor(async () => (await count(stack, "reports")) === 0, {
+        what: "the interval retention run to purge the expired report",
+      });
+      expect(await count(stack, "reports")).toBe(0);
+    } finally {
+      await stack.stop();
+    }
+  });
+
   test("label and synonym candidates older than 30 days are purged at startup", async () => {
     const hash = await candidateHash("retention-candidate-user");
     const stack = await startStack({

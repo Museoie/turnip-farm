@@ -264,7 +264,7 @@ export async function handlePostTrainingSourcePage(req: Request, deps: ModelsDep
   return Response.json({ version, training_sources_staged: staged.count });
 }
 
-/** Deletes training-source pages no publish consumed; run with the hourly retention jobs. */
+/** Deletes training-source pages no publish consumed; run with the retention jobs. */
 export async function purgeStaleTrainingSourcePages(sql: SQL): Promise<number> {
   const result = await sql`
     DELETE FROM model_training_source_pages WHERE staged_at < now() - ${STALE_PAGE_AGE}::interval`;
