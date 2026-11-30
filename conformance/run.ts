@@ -126,11 +126,11 @@ for (const { target, code, output } of results) {
   const lines = output.split("\n").filter((line) => !line.startsWith("(pass)"));
   console.log(lines.join("\n").trim());
   if (code === 0) continue;
-  // The #97 test pins a Bun bug (concurrent same-label replaces 500 on
-  // Bun; Rust serializes them with SELECT ... FOR UPDATE): it is expected
-  // to fail on the Bun target and must not fail the run. Any other Bun
-  // failure, any Rust failure, or a Bun run that dies without a failing
-  // test line still fails the run.
+  // The concurrent-replace test pins a Bun bug (concurrent same-label
+  // replaces 500 on Bun; Rust serializes them with SELECT ... FOR
+  // UPDATE): it is expected to fail on the Bun target and must not fail
+  // the run. Any other Bun failure, any Rust failure, or a Bun run that
+  // dies without a failing test line still fails the run.
   if (target === "bun") {
     const failures = lines.filter((line) => line.startsWith("(fail)"));
     // Match the full test title, not a substring: a future test with a

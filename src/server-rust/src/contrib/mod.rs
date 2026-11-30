@@ -94,7 +94,9 @@ pub fn pool(state: &AppState) -> &DbPool {
 /// route cap first. The other callers (clips, labels) map a null body to
 /// their own validation error, so only the over-cap case is an `Err`
 /// (422 with `details.maxBytes`); a body that never arrives is the bare
-/// 408, and a body past the 1 MiB global cap is the bare 413.
+/// 408. The bare 413 only fires on a 1 MiB route (past the cap there) or
+/// on a declared `Content-Length` past 1 MiB, which the server answers
+/// before reading; on a smaller route a body past the cap is the 422.
 pub async fn parse_body_lenient(
     req: &mut Request,
     max_bytes: usize,

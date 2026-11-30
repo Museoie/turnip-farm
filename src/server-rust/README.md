@@ -81,10 +81,11 @@ Route {
   is 404.
 - A pattern segment starting with `:` captures one path segment into
   `request.params`.
-- `Request.body` is already read (capped at 1 MiB by the server — see
-  below); parse it with `read_json_body(&request, body_cap_for(&method,
-  &path))`, which is `readJsonObject` in `src/contrib/validate.ts`: over
-  the route's cap is a 422 with `details.maxBytes`; anything that is not a
+- `Request.body` is the still-unread body stream; the server never
+  reads it. A handler reads it, after authenticating, with
+  `read_json_body(&mut request, body_cap_for(&method, &path)).await`,
+  which is `readJsonObject` in `src/contrib/validate.ts`: over the
+  route's cap is a 422 with `details.maxBytes`; anything that is not a
   JSON object is a 422 "body must be a JSON object".
 - Handlers never return an error — convert failures to responses with
   `ApiError::into_response`, so an unexpected failure is a 500, never a
