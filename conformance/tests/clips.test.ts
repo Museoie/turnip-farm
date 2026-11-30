@@ -375,11 +375,15 @@ describe("clips", () => {
     // Fire all 11 at once: exactly one of them must be the 11th arrival and
     // answer 429, whichever it is. The 429 proves the queue was full, so
     // the gate may be released as soon as it is observed — no deadlock.
+    // Which of the 11 the server answers 429 to is racy (arrival order),
+    // so the transcript comparison skips them (noCompare): the assertion
+    // is on the outcome — exactly one 429 and ten 200s — not on which
+    // request was refused.
     const settled: ApiResult[] = [];
     const submissions: Promise<void>[] = [];
     for (let i = 0; i < 11; i++) {
       submissions.push(
-        client.post("/clips", { clips: [clipBody(sourceId, key)] }).then(
+        client.post("/clips", { clips: [clipBody(sourceId, key)] }, { noCompare: true }).then(
           (r) => {
             settled.push(r);
           },
@@ -533,6 +537,40 @@ describe("clips", () => {
       expect(rows.length).toBeLessThanOrEqual(names.length);
       expect(new Set(rows.map((r) => r.trick_name)).size).toBe(rows.length);
       for (const row of rows) expect(names).toContain(row.trick_name);
+    });
+
+    test("concurrent same-label replaces all succeed (issue #97): five parallel replaces with the same label set", async () => {
+      const { client, key, clipId } = await setupClip();
+      // #97: the Bun server answers 500 for the losers of concurrent
+      // identical label replaces — replaceLabelSet does DELETE + INSERT
+      // with no clip-row lock and collides on labels_clip_trick_uniq.
+      // The Rust server locks the clip row (SELECT ... FOR UPDATE) before
+      // the DELETE, so the replaces serialize and every one answers 200
+      // with the stored set exactly that one label, no dupes. Which
+      // replace lands last is racy, so the transcript comparison skips
+      // these exchanges (noCompare) and the assertion is on the outcome.
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          client.post(
+            `/clips/${clipId}/labels`,
+            { source_key: key, labels: [{ name: "cork", origin: "typed" }] },
+            { noCompare: true },
+          ),
+        ),
+      );
+      for (const result of results) {
+        expect(result.status).toBe(200);
+        expect(result.body).toEqual({
+          clip_id: clipId,
+          labels: [{ name: "cork", origin: "typed" }],
+          taxonomy_version: 1,
+        });
+      }
+      const rows = await stack.db.query<{ trick_name: string }>(
+        `SELECT trick_name FROM labels WHERE clip_id = $1 ORDER BY trick_name`,
+        [clipId],
+      );
+      expect(rows).toEqual([{ trick_name: "cork" }]);
     });
   });
 });

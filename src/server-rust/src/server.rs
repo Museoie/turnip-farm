@@ -1,0 +1,959 @@
+//! The HTTP server: `src/app.ts` (routing, rate limits, body caps, static
+//! serving) plus `src/index.ts` (startup, the listen log line, SIGTERM
+//! shutdown).
+//!
+//! The router matches `(method, path)` exactly: a wrong method on a known
+//! path is 404 in the API error shape (never 405), and HEAD on a GET route
+//! is 404 — hyper does not synthesize HEAD answers from GET routes, and
+//! neither does the farm's router.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::Context;
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request as HyperRequest, Response};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, watch};
+
+use crate::config::{Config, load_config};
+use crate::db::{DbPool, create_pool};
+use crate::errors::{ApiError, Body, ErrorCode, empty, json_response};
+use crate::ratelimit::{TokenBucket, client_address};
+use crate::static_files::serve_client_file;
+
+/// The largest request body any route reads: `Bun.serve`'s
+/// `maxRequestBodySize` is the largest route cap (1 MiB). A body over it
+/// never reaches the handler: the answer is a bare 413 — empty body,
+/// `connection: close` — not the route's 422 `BodyTooLargeError`.
+pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// The largest request body a route reads unless it names its own cap
+/// (`MAX_JSON_BODY_BYTES` in `src/contrib/validate.ts`).
+pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+
+/// The body cap on `POST /api/clips` (`MAX_CLIPS_BODY_BYTES`).
+pub const MAX_CLIPS_BODY_BYTES: usize = 1024 * 1024;
+
+/// The body cap on `POST /api/models*` (`MAX_PUBLISH_BODY_BYTES`).
+pub const MAX_MODELS_BODY_BYTES: usize = 128 * 1024;
+
+/// The body cap on `POST /api/quarantine` (`MAX_QUARANTINE_BODY_BYTES`).
+pub const MAX_QUARANTINE_BODY_BYTES: usize = 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// AppState
+// ---------------------------------------------------------------------------
+
+/// The per-IP rate-limit buckets (`RateLimits` in `src/app.ts`).
+pub struct RateLimits {
+    /// Per-user token bucket for the contribution POSTs and `POST /api/reports` (§7.2).
+    pub user: TokenBucket,
+    /// Per-IP token bucket for `POST /api/auth/apple` and
+    /// `POST /api/auth/apple/notifications` (§7.2).
+    pub ip: TokenBucket,
+    /// Per-IP token bucket for the public GET endpoints (§7.2).
+    pub public_ip: TokenBucket,
+    /// Per-IP token bucket for every `/api/admin/*` and `/auth/*` request,
+    /// before any session lookup (§7.2).
+    pub admin_ip: TokenBucket,
+    /// Proxies, besides loopback, whose X-Forwarded-For the per-IP buckets
+    /// read through (§7.2).
+    pub trusted_proxies: Vec<crate::ratelimit::ProxyRange>,
+}
+
+impl RateLimits {
+    pub fn new(trusted_proxies: Vec<crate::ratelimit::ProxyRange>) -> Self {
+        RateLimits {
+            user: TokenBucket::new(60, 60),
+            ip: TokenBucket::new(10, 10),
+            public_ip: TokenBucket::new(30, 30),
+            admin_ip: TokenBucket::new(60, 60),
+            trusted_proxies,
+        }
+    }
+}
+
+/// The cached JWKS for the auth builder (Apple + the admin auth service).
+/// The auth builder owns the fetch/refresh logic; the foundation only
+/// reserves the slot so the cache is shared across requests instead of
+/// fetched per request.
+#[derive(Default)]
+pub struct JwksCache {
+    /// The keys, as decoded JSON, in the order the JWKS listed them.
+    pub keys: Vec<Value>,
+    /// `Date.now()` milliseconds of the last successful fetch; 0 when never.
+    pub fetched_at_ms: u64,
+}
+
+/// Everything a handler needs, shared across requests.
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub pool: DbPool,
+    /// Outbound HTTP client (Apple, R2, the auth service). Built with the
+    /// system proxy, so it honours `HTTPS_PROXY` — the conformance harness
+    /// points it at a CONNECT proxy for the fakes — and with the system
+    /// roots, so it trusts the harness CA through `SSL_CERT_FILE`.
+    pub http_client: reqwest::Client,
+    pub limits: RateLimits,
+    pub jwks_cache: RwLock<JwksCache>,
+    /// The JWKS cache for Apple server-to-server notifications, separate
+    /// from `jwks_cache` (identity tokens). Bun creates one
+    /// `createRemoteJWKSet` per verifier (`src/index.ts` builds a
+    /// `createAppleTokenVerifier` for sign-in and a separate
+    /// `createAppleJwtVerifier` for notifications), so each fetches the
+    /// JWKS once on first use — two GET /auth/keys in a run that uses
+    /// both. A single shared cache would fetch only once and the
+    /// transcript would differ. The admin auth service does not use
+    /// either slot (it has its own JWKS handling in `auth_client.rs`).
+    pub notification_jwks_cache: RwLock<JwksCache>,
+    /// The admin-session lookup the pipeline builder's `/api/admin/*`
+    /// routes use (`authenticateAdmin` in `src/auth/admin.ts`): the
+    /// refresh-capable implementation from the auth builder
+    /// (`AuthAdminAuthenticator`, which delegates to
+    /// `require_admin_session`). The pipeline builder's DB-only
+    /// `DbAdminAuthenticator` is the fallback it ships, not the one
+    /// wired here — a due re-check must refresh, not answer as if the
+    /// auth service were unreachable.
+    pub admin_authenticator: Arc<dyn crate::pipeline::AdminAuthenticator>,
+}
+
+// ---------------------------------------------------------------------------
+// Requests and handlers
+// ---------------------------------------------------------------------------
+
+/// One request, as a handler sees it: the body is already read (capped at
+/// 1 MiB by the server — see `MAX_REQUEST_BODY_BYTES`), the path is
+/// normalized (see `normalize_path`), and `params` holds the `:name`
+/// captures from the route pattern that matched.
+pub struct Request {
+    pub method: Method,
+    pub path: String,
+    pub query: String,
+    pub headers: HeaderMap,
+    pub peer: Option<SocketAddr>,
+    pub body: Bytes,
+    pub params: HashMap<String, String>,
+}
+
+impl Request {
+    /// The path segments, the way `src/app.ts` splits the pathname
+    /// (`pathname.split("/").filter(Boolean)`).
+    pub fn segments(&self) -> Vec<&str> {
+        self.path.split('/').filter(|segment| !segment.is_empty()).collect()
+    }
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A route handler: it takes the shared state and one request and answers
+/// with a response. Handlers never return an error — they convert failures
+/// to responses (`ApiError::into_response`), so an unexpected failure in a
+/// handler is a 500, never a dropped connection.
+pub type Handler = Arc<
+    dyn Fn(Arc<AppState>, Request) -> BoxFuture<'static, Response<Body>> + Send + Sync,
+>;
+
+/// Wraps an `async fn` as a `Handler`.
+pub fn handler<F, Fut>(f: F) -> Handler
+where
+    F: Fn(Arc<AppState>, Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<Body>> + Send + 'static,
+{
+    Arc::new(move |state, request| Box::pin(f(state, request)))
+}
+
+/// One route: a method and a path pattern. A pattern segment starting with
+/// `:` captures one path segment into `Request::params` under that name.
+pub struct Route {
+    pub method: Method,
+    pub pattern: &'static [&'static str],
+    pub handler: Handler,
+}
+
+impl Route {
+    fn matches(&self, method: &Method, segments: &[&str]) -> Option<HashMap<String, String>> {
+        if self.method != *method || self.pattern.len() != segments.len() {
+            return None;
+        }
+        let mut params = HashMap::new();
+        for (pattern, segment) in self.pattern.iter().zip(segments.iter()) {
+            if let Some(name) = pattern.strip_prefix(':') {
+                params.insert(name.to_string(), (*segment).to_string());
+            } else if pattern != segment {
+                return None;
+            }
+        }
+        Some(params)
+    }
+}
+
+/// The routes. Route builders add their entries here; the foundation ships
+/// only `GET /healthz` — the API routes 404 until their builders land.
+pub fn routes() -> Vec<Route> {
+    vec![
+        Route {
+            method: Method::GET,
+            pattern: &["healthz"],
+            handler: handler(|_state, _request| async {
+                json_response(StatusCode::OK, json!({ "status": "ok" }))
+            }),
+        },
+        // Apple auth (auth builder): sign-in, sign-out, Apple
+        // notifications, account deletion.
+        Route {
+            method: Method::POST,
+            pattern: &["api", "auth", "apple"],
+            handler: handler(crate::auth::sessions::handle_sign_in),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "auth", "signout"],
+            handler: handler(crate::auth::sessions::handle_sign_out),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "auth", "apple", "notifications"],
+            handler: handler(crate::auth::notifications::handle_apple_notifications),
+        },
+        Route {
+            method: Method::DELETE,
+            pattern: &["api", "account"],
+            handler: handler(crate::auth::account::handle_delete_account),
+        },
+        // Admin OIDC (auth builder): login, callback, logout, events,
+        // session.
+        Route {
+            method: Method::GET,
+            pattern: &["auth", "login"],
+            handler: handler(crate::auth::admin::handle_admin_login),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["auth", "callback"],
+            handler: handler(crate::auth::admin::handle_admin_callback),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["auth", "logout"],
+            handler: handler(crate::auth::admin::handle_admin_logout),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["auth", "events"],
+            handler: handler(crate::auth::admin::handle_auth_events),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "admin", "session"],
+            handler: handler(crate::auth::admin::handle_admin_session),
+        },
+        // Contrib (contrib builder): consent, sources, clips, labels,
+        // reports.
+        Route {
+            method: Method::POST,
+            pattern: &["api", "consent"],
+            handler: handler(crate::contrib::consent::handle_post_consent),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "sources"],
+            handler: handler(crate::contrib::sources::handle_register_source),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "sources", ":id"],
+            handler: handler(crate::contrib::sources::handle_get_source),
+        },
+        Route {
+            method: Method::DELETE,
+            pattern: &["api", "sources", ":id"],
+            handler: handler(crate::contrib::sources::handle_delete_source),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "sources", ":id", "pose"],
+            handler: handler(crate::contrib::sources::handle_get_source_pose),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "clips"],
+            handler: handler(crate::contrib::clips::handle_post_clips),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "clips", ":id", "labels"],
+            handler: handler(crate::contrib::clips::handle_post_clip_labels),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "labels", "candidates"],
+            handler: handler(crate::contrib::labels::handle_post_label_candidates),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "labels", "synonyms"],
+            handler: handler(crate::contrib::labels::handle_post_label_synonyms),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "labels", "export"],
+            handler: handler(crate::contrib::labels::handle_get_labels_export),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "reports"],
+            handler: handler(crate::contrib::reports::handle_post_report),
+        },
+        // Pipeline / admin (pipeline builder): taxonomy, models, stats,
+        // quarantine, admin sources, holdout, synonyms, merges. The
+        // holdout PUT/DELETE share one handler with a `bool`.
+        Route {
+            method: Method::GET,
+            pattern: &["api", "taxonomy", "current"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::taxonomy::handle_get_taxonomy_current(state, request).await
+            }),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "models", "current"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::models::handle_get_models_current(state, request).await
+            }),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "stats"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::stats::handle_get_stats(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "models"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::models::handle_post_models(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "models", "training-sources"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::models::handle_post_training_sources(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "quarantine"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::quarantine::handle_post_quarantine(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "quarantine", ":id", "release"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::quarantine::handle_release_quarantine(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "quarantine", ":id", "purge"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::quarantine::handle_purge_quarantine(state, request).await
+            }),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "admin", "sources"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_list_admin_sources(state, request).await
+            }),
+        },
+        Route {
+            method: Method::PUT,
+            pattern: &["api", "admin", "sources", ":id", "holdout"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_set_admin_holdout(state, request, true).await
+            }),
+        },
+        Route {
+            method: Method::DELETE,
+            pattern: &["api", "admin", "sources", ":id", "holdout"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_set_admin_holdout(state, request, false).await
+            }),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "admin", "sources", ":id", "pose"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_get_admin_source_pose(state, request).await
+            }),
+        },
+        Route {
+            method: Method::GET,
+            pattern: &["api", "admin", "synonyms"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_list_admin_synonyms(state, request).await
+            }),
+        },
+        Route {
+            method: Method::POST,
+            pattern: &["api", "admin", "merges"],
+            handler: handler(|state, request| async move {
+                crate::pipeline::admin::handle_post_admin_merge(state, request).await
+            }),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Paths and bodies
+// ---------------------------------------------------------------------------
+
+/// Normalizes a request path the way Bun does before the handler sees it
+/// (conformance/README.md "Pinned Bun behaviours"): `..` and `%2e%2e`
+/// segments resolve lexically, so `/../package.json` answers like
+/// `/package.json`. Other percent-encodings stay encoded — in particular
+/// `%2f` is NOT a slash here, so `/..%2f…` survives to the static handler,
+/// which decodes it and answers 404.
+pub fn normalize_path(raw_path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for (index, segment) in raw_path.split('/').enumerate() {
+        if index == 0 {
+            continue; // the empty segment before the leading '/'
+        }
+        // WHATWG URL treats a segment as a dot segment when it is `.` or
+        // `..` after percent-decoding `%2e` (any case, in any position).
+        let dot_decoded = segment.replace("%2e", ".").replace("%2E", ".");
+        match dot_decoded.as_str() {
+            "." => {}
+            ".." => {
+                out.pop();
+            }
+            _ => out.push(segment),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// The body cap for a route (`readJsonObject`'s `maxBytes`): 1 MiB on
+/// `POST /api/clips` and `POST /api/quarantine`, 128 KiB on
+/// `POST /api/models*`, 64 KiB everywhere else.
+pub fn body_cap_for(method: &Method, path: &str) -> usize {
+    if *method != Method::POST {
+        return MAX_JSON_BODY_BYTES;
+    }
+    match path {
+        "/api/clips" | "/api/quarantine" => MAX_CLIPS_BODY_BYTES,
+        "/api/models" | "/api/models/training-sources" => MAX_MODELS_BODY_BYTES,
+        _ if path.starts_with("/api/models/") => MAX_MODELS_BODY_BYTES,
+        _ => MAX_JSON_BODY_BYTES,
+    }
+}
+
+/// Parses a JSON object body of at most `max_bytes`, the way
+/// `readJsonObject` in `src/contrib/validate.ts` does: over the cap is a
+/// 422 with `details.maxBytes`; anything that is not a JSON object is a
+/// 422 "body must be a JSON object". The body is already in memory, capped
+/// at 1 MiB by the server, so this never reads the socket.
+pub fn read_json_body(request: &Request, max_bytes: usize) -> Result<Value, ApiError> {
+    if request.body.len() > max_bytes {
+        return Err(ApiError::body_too_large(max_bytes));
+    }
+    match serde_json::from_slice::<Value>(&request.body) {
+        Ok(Value::Object(_)) => Ok(serde_json::from_slice(&request.body)
+            .expect("the body just parsed as a JSON object")),
+        _ => Err(ApiError::new(
+            ErrorCode::ValidationError,
+            "body must be a JSON object",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+/// Dispatches one request: the route table first, then the built client for
+/// a non-API, non-auth GET, then 404 in the API error shape. `/api/*` and
+/// `/auth/*` never fall through to the client.
+pub async fn dispatch(state: Arc<AppState>, mut request: Request) -> Response<Body> {
+    let segments = request.segments();
+    for route in routes() {
+        if let Some(params) = route.matches(&request.method, &segments) {
+            request.params = params;
+            return (route.handler)(Arc::clone(&state), request).await;
+        }
+    }
+    if request.method == Method::GET
+        && !matches!(segments.first(), Some(&"api" | &"auth"))
+    {
+        if let Some(client_dir) = &state.config.client_dir {
+            if let Some(response) = serve_client_file(client_dir, &request.path).await {
+                return response;
+            }
+        }
+    }
+    ApiError::new(ErrorCode::NotFound, "Not found").into_response()
+}
+
+/// The pre-route per-IP rate limits from `startServer` in `src/app.ts`,
+/// applied before routing (and before any session lookup for the admin
+/// bucket): 10/min on sign-in and notifications, 30/min on the public
+/// GETs, 60/min on every `/api/admin/*` and `/auth/*` request. `GET
+/// /healthz` is in no bucket.
+fn rate_limit_response(
+    state: &AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+) -> Option<Response<Body>> {
+    let peer = peer.map(|addr| addr.ip().to_string());
+    let forwarded_for = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok());
+    let client = client_address(peer.as_deref(), forwarded_for, &state.limits.trusted_proxies);
+    let check = |bucket: &TokenBucket| -> Option<Response<Body>> {
+        if bucket.take(&client) {
+            None
+        } else {
+            Some(ApiError::rate_limited(bucket.retry_after_secs(&client)).into_response())
+        }
+    };
+    if *method == Method::POST
+        && (path == "/api/auth/apple" || path == "/api/auth/apple/notifications")
+    {
+        if let Some(response) = check(&state.limits.ip) {
+            return Some(response);
+        }
+    }
+    if *method == Method::GET
+        && (path == "/api/taxonomy/current"
+            || path == "/api/models/current"
+            || path == "/api/stats")
+    {
+        if let Some(response) = check(&state.limits.public_ip) {
+            return Some(response);
+        }
+    }
+    if path == "/api/admin"
+        || path.starts_with("/api/admin/")
+        || path == "/auth"
+        || path.starts_with("/auth/")
+    {
+        if let Some(response) = check(&state.limits.admin_ip) {
+            return Some(response);
+        }
+    }
+    None
+}
+
+/// The bare 413 for a body over 1 MiB: empty body, `connection: close`,
+/// no farm error shape.
+fn too_large_response() -> Response<Body> {
+    let mut response = Response::new(empty());
+    *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+    response.headers_mut().insert(
+        CONNECTION,
+        HeaderValue::from_static("close"),
+    );
+    response
+}
+
+enum BodyRead {
+    TooLarge,
+    Failed,
+}
+
+/// Reads the request body, stopping past the 1 MiB global cap.
+async fn read_body_capped(mut body: Incoming) -> Result<Bytes, BodyRead> {
+    let mut bytes = Vec::new();
+    loop {
+        match body.frame().await {
+            None => break,
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if bytes.len() + data.len() > MAX_REQUEST_BODY_BYTES {
+                        return Err(BodyRead::TooLarge);
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+            Some(Err(_)) => return Err(BodyRead::Failed),
+        }
+    }
+    Ok(Bytes::from(bytes))
+}
+
+async fn handle_request(
+    state: Arc<AppState>,
+    peer: Option<SocketAddr>,
+    request: HyperRequest<Incoming>,
+) -> Result<Response<Body>, std::convert::Infallible> {
+    let (parts, body) = request.into_parts();
+    // A declared length over the cap is a 413 without reading the body.
+    if let Some(length) = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok())
+    {
+        if length > MAX_REQUEST_BODY_BYTES as u64 {
+            return Ok(too_large_response());
+        }
+    }
+    let body = match read_body_capped(body).await {
+        Ok(body) => body,
+        Err(BodyRead::TooLarge) => return Ok(too_large_response()),
+        Err(BodyRead::Failed) => return Ok(ApiError::internal().into_response()),
+    };
+    let path = normalize_path(parts.uri.path());
+    if let Some(response) =
+        rate_limit_response(&state, peer, &parts.headers, &parts.method, &path)
+    {
+        return Ok(response);
+    }
+    Ok(dispatch(
+        state,
+        Request {
+            method: parts.method,
+            path,
+            query: parts.uri.query().unwrap_or("").to_string(),
+            headers: parts.headers,
+            peer,
+            body,
+            params: HashMap::new(),
+        },
+    )
+    .await)
+}
+
+// ---------------------------------------------------------------------------
+// Startup and shutdown
+// ---------------------------------------------------------------------------
+
+/// The number of connections still open, watched so shutdown can wait for
+/// the in-flight requests to finish.
+struct InFlight {
+    count: watch::Receiver<usize>,
+    count_tx: watch::Sender<usize>,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        let (count_tx, count) = watch::channel(0);
+        InFlight { count, count_tx }
+    }
+
+    fn add(&self) {
+        self.count_tx.send_modify(|count| *count += 1);
+    }
+
+    fn done(&self) {
+        self.count_tx.send_modify(|count| *count = count.saturating_sub(1));
+    }
+
+    async fn wait_until_empty(&self) {
+        let mut count = self.count.clone();
+        loop {
+            if *count.borrow() == 0 {
+                return;
+            }
+            if count.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Starts the server the way production starts it: reads the config (exits
+/// 1 with `Invalid configuration:\n  - ...` when it is invalid), builds
+/// the pool and the HTTP client, runs the retention job once, starts the
+/// retention loop and the ingest poller, listens, and serves until SIGTERM.
+///
+/// The pool opens no connections here, so an unreachable database does not
+/// stop startup — `/healthz` still answers. The retention startup run
+/// never fails the boot (each step catches its own error and logs it);
+/// the ingest poller is off when `INGEST_POLL_INTERVAL_MS` is 0.
+pub async fn run() -> anyhow::Result<()> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let config = match load_config(&env) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    let http_client = reqwest::Client::builder()
+        .build()
+        .context("could not build the HTTP client")?;
+    let pool = create_pool(&config.database_url).context("could not build the database pool")?;
+    let state = Arc::new(AppState {
+        limits: RateLimits::new(config.trusted_proxies.clone()),
+        config: Arc::new(config),
+        pool,
+        http_client,
+        jwks_cache: RwLock::new(JwksCache::default()),
+        notification_jwks_cache: RwLock::new(JwksCache::default()),
+        admin_authenticator: Arc::new(crate::auth::admin::AuthAdminAuthenticator),
+    });
+    // Bun awaits the retention run before listening (`src/index.ts`), then
+    // repeats on a timer — mirror that order exactly. The idle-account
+    // deleter is the auth builder's `delete_idle_accounts`. The Arc is
+    // typed as the trait object so both the borrow (startup run) and the
+    // move (the loop) coerce.
+    let idle_deleter: Arc<dyn crate::pipeline::retention::IdleAccountDeleter> =
+        Arc::new(crate::auth::account::AccountIdleDeleter);
+    crate::pipeline::retention::run_retention_once(&state, Some(&idle_deleter)).await;
+    let retention =
+        crate::pipeline::retention::start_retention_loop(Arc::clone(&state), Some(idle_deleter));
+    let ingest_poller = crate::ingest::worker::start_ingest_poller(Arc::clone(&state));
+    let port = state.config.port;
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .context("could not bind the listen socket")?;
+    println!("turnip-farm listening on http://localhost:{port}");
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
+    let (shutdown_tx, _) = watch::channel(false);
+    let in_flight = Arc::new(InFlight::new());
+    #[cfg(unix)]
+    {
+        let shutdown_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let mut sigterm = tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            )
+            .expect("the SIGTERM handler installs");
+            sigterm.recv().await;
+            let _ = shutdown_tx.send(true);
+        });
+    }
+    let mut shutdown = shutdown_tx.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        eprintln!("accept failed: {error}");
+                        continue;
+                    }
+                };
+                let state = Arc::clone(&state);
+                let in_flight = Arc::clone(&in_flight);
+                let mut conn_shutdown = shutdown_tx.subscribe();
+                in_flight.add();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |request| {
+                        let state = Arc::clone(&state);
+                        handle_request(state, Some(peer), request)
+                    });
+                    let connection =
+                        http1::Builder::new().serve_connection(io, service);
+                    tokio::pin!(connection);
+                    let mut shutdown_fired = false;
+                    tokio::select! {
+                        _ = &mut connection => {}
+                        _ = conn_shutdown.changed() => {
+                            shutdown_fired = true;
+                            connection.as_mut().graceful_shutdown();
+                        }
+                    }
+                    // After `graceful_shutdown` the connection must still
+                    // be polled until the in-flight requests finish; a
+                    // connection that ended on its own is not polled again.
+                    if shutdown_fired {
+                        if let Err(error) = connection.await {
+                            eprintln!("connection error: {error}");
+                        }
+                    }
+                    in_flight.done();
+                });
+            }
+        }
+    }
+
+    // Graceful shutdown on SIGTERM, the way `docker stop` and `systemctl
+    // restart` stop the Bun server: stop accepting connections, let
+    // in-flight requests finish, then close the database pool. The
+    // background jobs stop first: the retention timer is cleared and the
+    // ingest poller aborted, so no new work starts while draining.
+    println!("turnip-farm shutting down");
+    retention.stop();
+    if let Some(poller) = &ingest_poller {
+        poller.abort();
+    }
+    in_flight.wait_until_empty().await;
+    drop(state);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::Body;
+    use http_body_util::BodyExt;
+
+    async fn body_text(response: Response<Body>) -> String {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn normalize_path_resolves_dot_segments_like_bun() {
+        assert_eq!(normalize_path("/../package.json"), "/package.json");
+        assert_eq!(normalize_path("/%2e%2e/package.json"), "/package.json");
+        assert_eq!(normalize_path("/%2E%2E/package.json"), "/package.json");
+        assert_eq!(normalize_path("/a/./b/../c"), "/a/c");
+        assert_eq!(normalize_path("/a/b/"), "/a/b/");
+        assert_eq!(normalize_path("/healthz"), "/healthz");
+        assert_eq!(normalize_path("/"), "/");
+        // Encoded slashes are NOT slashes here: they survive to the static
+        // handler, which decodes them and answers 404.
+        assert_eq!(normalize_path("/..%2fpackage.json"), "/..%2fpackage.json");
+        assert_eq!(normalize_path("/..%00/package.json"), "/..%00/package.json");
+    }
+
+    #[test]
+    fn body_cap_for_matches_the_route_caps() {
+        assert_eq!(body_cap_for(&Method::POST, "/api/clips"), 1_048_576);
+        assert_eq!(body_cap_for(&Method::POST, "/api/quarantine"), 1_048_576);
+        assert_eq!(body_cap_for(&Method::POST, "/api/models"), 131_072);
+        assert_eq!(
+            body_cap_for(&Method::POST, "/api/models/training-sources"),
+            131_072
+        );
+        assert_eq!(body_cap_for(&Method::POST, "/api/sources"), 65_536);
+        assert_eq!(body_cap_for(&Method::GET, "/api/clips"), 65_536);
+    }
+
+    #[test]
+    fn read_json_body_enforces_the_cap_and_the_object_shape() {
+        let body = |bytes: &[u8]| Request {
+            method: Method::POST,
+            path: "/api/sources".to_string(),
+            query: String::new(),
+            headers: HeaderMap::new(),
+            peer: None,
+            body: Bytes::copy_from_slice(bytes),
+            params: HashMap::new(),
+        };
+        let ok = read_json_body(&body(br#"{"a":1}"#), 65_536).unwrap();
+        assert_eq!(ok, json!({ "a": 1 }));
+        let err = read_json_body(&body(b"[1, 2]"), 65_536).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert_eq!(err.message, "body must be a JSON object");
+        let err = read_json_body(&body(b"not json"), 65_536).unwrap_err();
+        assert_eq!(err.message, "body must be a JSON object");
+        let err = read_json_body(&body(b""), 65_536).unwrap_err();
+        assert_eq!(err.message, "body must be a JSON object");
+        let big = vec![b'x'; 65_537];
+        let err = read_json_body(&body(&big), 65_536).unwrap_err();
+        assert_eq!(err.message, "The request body exceeds 65536 bytes");
+        assert_eq!(err.details, json!({ "maxBytes": 65_536 }));
+    }
+
+    #[tokio::test]
+    async fn dispatch_answers_healthz_and_404s_everything_else() {
+        // A state with no client dir and a pool that is never used: the
+        // pool build opens no connections.
+        let state = test_state(None);
+        let request = |method: Method, path: &str| Request {
+            method,
+            path: path.to_string(),
+            query: String::new(),
+            headers: HeaderMap::new(),
+            peer: None,
+            body: Bytes::new(),
+            params: HashMap::new(),
+        };
+        let healthz = dispatch(Arc::clone(&state), request(Method::GET, "/healthz")).await;
+        assert_eq!(healthz.status(), StatusCode::OK);
+        assert_eq!(body_text(healthz).await, r#"{"status":"ok"}"#);
+
+        // HEAD on a GET route is 404: the router matches the method exactly.
+        let head = dispatch(Arc::clone(&state), request(Method::HEAD, "/healthz")).await;
+        assert_eq!(head.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_text(head).await,
+            r#"{"error":{"code":"NOT_FOUND","message":"Not found","details":{}}}"#
+        );
+
+        // Unknown /api paths 404 in the API shape, never the SPA shell.
+        let nope = dispatch(Arc::clone(&state), request(Method::GET, "/api/nope")).await;
+        assert_eq!(nope.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_text(nope).await,
+            r#"{"error":{"code":"NOT_FOUND","message":"Not found","details":{}}}"#
+        );
+
+        // A wrong method on a known path is 404, never 405.
+        let wrong = dispatch(Arc::clone(&state), request(Method::GET, "/reports")).await;
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn test_state(client_dir: Option<std::path::PathBuf>) -> Arc<AppState> {
+        let mut env = HashMap::new();
+        env.insert(
+            "DATABASE_URL".to_string(),
+            "postgres://postgres:postgres@127.0.0.1:1/farm".to_string(),
+        );
+        // The config is only read for its client dir and rate limits here;
+        // the pool is never used, so the database need not exist.
+        let config = crate::config::Config {
+            port: 3000,
+            database_url: env["DATABASE_URL"].clone(),
+            r2: crate::config::R2Config {
+                account_id: "a".to_string(),
+                access_key_id: "b".to_string(),
+                secret_access_key: "c".to_string(),
+                bucket: "d".to_string(),
+            },
+            app_bundle_id: "kim.hoie.turnip".to_string(),
+            apple: crate::config::AppleConfig {
+                team_id: "T".to_string(),
+                key_id: "K".to_string(),
+                private_key_pem: String::new(),
+                refresh_token_key: [0; 32],
+            },
+            pipeline_key: "p".to_string(),
+            admin_auth: None,
+            trusted_proxies: vec![],
+            current_disclosure_version: 3,
+            ingest_interval_ms: 0,
+            retention_interval_ms: 3_600_000,
+            client_dir,
+        };
+        Arc::new(AppState {
+            config: Arc::new(config),
+            pool: create_pool("postgres://postgres:postgres@127.0.0.1:1/farm").unwrap(),
+            http_client: reqwest::Client::builder().build().unwrap(),
+            limits: RateLimits::new(vec![]),
+            jwks_cache: RwLock::new(JwksCache::default()),
+            notification_jwks_cache: RwLock::new(JwksCache::default()),
+            admin_authenticator: Arc::new(crate::auth::admin::AuthAdminAuthenticator),
+        })
+    }
+}

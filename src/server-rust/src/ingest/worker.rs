@@ -1,0 +1,667 @@
+//! The ingest worker (BACKEND_DESIGN.md §1.2.10), a port of
+//! `src/ingest/worker.ts`: turns a staged upload into the canonical stored
+//! blob.
+//!
+//! Pipeline per staged source:
+//!   1. Read the staged `.tkp1.gz` (capped at 64 MiB), verify the staged
+//!      transport checksum when the object carries one (R2 enforced a
+//!      checksum at PUT time), canonicalize to 10 Hz
+//!      (`canonicalize_staged`, gunzip cap 64 MiB; canonical size checked
+//!      against the same cap) and hash the canonical bytes.
+//!   2. Read the staged object again and PUT the canonical bytes to
+//!      `r2_key`, declaring that size and digest, so R2 refuses any byte
+//!      that differs. The S3 PUT is atomic, so a failed PUT leaves no
+//!      partial blob. Then set `sources.sha256` to the digest.
+//!   3. Delete the staged object (best-effort; a failed delete is retried
+//!      by the next poll — re-ingest is byte-identical, hence idempotent).
+//!
+//! Failure promise: a failed ingest leaves `sources.sha256` NULL
+//! (untouched on re-ingest) and stores no partial blob at `r2_key`. The
+//! client keeps polling `blob_present`; clip submission answers 422
+//! BLOB_MISSING until ingest completes. A digest of the as-sent bytes is
+//! never stored.
+//!
+//! The whole ingest runs under the heavy-jobs permit (`heavy_jobs` in
+//! `crate::contrib`), serialized with the training export's peaks.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use tokio::task::JoinHandle;
+
+use crate::contrib::{heavy_jobs, r2_config};
+use crate::db::DbPool;
+use crate::ingest::store::{BlobStore, BlobUpload, R2BlobStore};
+use crate::ingest::tkp1::canonicalize_staged;
+use crate::ingest::tkp1_codec::Tkp1Error;
+use crate::r2::{staging_key_for, R2Error, MAX_CANONICAL_BLOB_BYTES, STAGING_PREFIX};
+use crate::server::AppState;
+
+/// From this many R2 5xx answers in a row on, the poll failure is logged
+/// as an error with R2's whole answer; fewer are one warning each.
+pub const R2_5XX_IN_A_ROW_FOR_ERROR: u32 = 3;
+
+/// A failed ingest, in the worker's failure contract: `ingest failed
+/// [<reason>]` with an optional detail.
+#[derive(Debug)]
+pub struct IngestError {
+    pub reason: String,
+    pub detail: Option<String>,
+}
+
+impl IngestError {
+    pub fn new(reason: impl Into<String>, detail: Option<String>) -> Self {
+        IngestError {
+            reason: reason.into(),
+            detail,
+        }
+    }
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "ingest failed [{}]: {detail}", self.reason),
+            None => write!(f, "ingest failed [{}]", self.reason),
+        }
+    }
+}
+
+impl std::error::Error for IngestError {}
+
+/// What a single staged-source ingest can fail with. Bun throws the
+/// `IngestError` for worker-contract failures and rethrows R2/DB errors
+/// raw; the poller logs either one's message verbatim.
+#[derive(Debug)]
+pub enum IngestFailure {
+    Ingest(IngestError),
+    R2(R2Error),
+    Db(String),
+}
+
+impl fmt::Display for IngestFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IngestFailure::Ingest(error) => write!(f, "{error}"),
+            IngestFailure::R2(error) => write!(f, "{error}"),
+            IngestFailure::Db(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for IngestFailure {}
+
+impl From<IngestError> for IngestFailure {
+    fn from(error: IngestError) -> Self {
+        IngestFailure::Ingest(error)
+    }
+}
+
+impl From<R2Error> for IngestFailure {
+    fn from(error: R2Error) -> Self {
+        IngestFailure::R2(error)
+    }
+}
+
+impl From<tokio_postgres::Error> for IngestFailure {
+    fn from(error: tokio_postgres::Error) -> Self {
+        IngestFailure::Db(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestResult {
+    Ingested { sha256: String },
+    NothingStaged,
+}
+
+fn staged_key(source_id: &str) -> String {
+    staging_key_for(source_id)
+}
+
+async fn read_staged(
+    store: &dyn BlobStore,
+    source_id: &str,
+) -> Result<Option<(Vec<u8>, Option<String>)>, IngestFailure> {
+    let staged = store.get(&staged_key(source_id)).await?;
+    let Some(staged) = staged else {
+        return Ok(None);
+    };
+    let checksum = staged.checksum_sha256.clone();
+    let bytes = match staged.body.collect_bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(ingest_failure(error, source_id)),
+    };
+    Ok(Some((bytes, checksum)))
+}
+
+// An oversized or invalid staged upload is a failed ingest, not a crash:
+// keep it in the worker's failure contract so pollStagingOnce records it
+// and moves on to the next source instead of stalling the poll.
+fn ingest_failure(error: R2Error, source_id: &str) -> IngestFailure {
+    match &error {
+        R2Error::BlobTooLarge(blob) => IngestFailure::Ingest(IngestError::new(
+            "staged-too-large",
+            Some(format!(
+                "{} exceeds {} bytes",
+                staged_key(source_id),
+                blob.max_bytes
+            )),
+        )),
+        _ => IngestFailure::R2(error),
+    }
+}
+
+fn tkp1_failure(error: Tkp1Error) -> IngestFailure {
+    IngestFailure::Ingest(IngestError::new("invalid-staged-blob", Some(error.0)))
+}
+
+/// Ingest one staged source: read, verify, canonicalize, PUT, record the
+/// digest, delete the staged object. Runs under the heavy-jobs permit.
+pub async fn ingest_staged_source(
+    store: &dyn BlobStore,
+    pool: &DbPool,
+    source_id: &str,
+) -> Result<IngestResult, IngestFailure> {
+    let _heavy = heavy_jobs().clone().acquire_owned().await.ok();
+    ingest(store, pool, source_id).await
+}
+
+async fn ingest(
+    store: &dyn BlobStore,
+    pool: &DbPool,
+    source_id: &str,
+) -> Result<IngestResult, IngestFailure> {
+    if !is_source_id(source_id) {
+        return Err(IngestError::new("bad-source-id", Some(source_id.to_string())).into());
+    }
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| IngestFailure::Db(e.to_string()))?;
+    let row = client
+        .query_opt(
+            "SELECT id, r2_key FROM sources WHERE id = $1",
+            &[&source_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Err(IngestError::new("unknown-source", Some(source_id.to_string())).into());
+    };
+    let r2_key: String = row.get("r2_key");
+
+    let staged = read_staged(store, source_id).await?;
+    let Some((staged_bytes, staged_checksum)) = staged else {
+        return Ok(IngestResult::NothingStaged);
+    };
+    // Hash the staged bytes as they are canonicalized, and hash the
+    // canonical bytes as they are produced — the staged object is never
+    // held twice (the canonical bytes are the PUT body, bounded by the
+    // canonical cap below).
+    let staged_digest_b64 = BASE64_STANDARD.encode(Sha256::digest(&staged_bytes));
+    let canonical =
+        canonicalize_staged(&staged_bytes, MAX_CANONICAL_BLOB_BYTES).map_err(tkp1_failure)?;
+    if canonical.len() as u64 > MAX_CANONICAL_BLOB_BYTES {
+        return Err(IngestError::new(
+            "canonical-too-large",
+            Some(format!("exceeds {MAX_CANONICAL_BLOB_BYTES} bytes")),
+        )
+        .into());
+    }
+    if let Some(checksum) = &staged_checksum {
+        if staged_digest_b64 != *checksum {
+            return Err(IngestError::new(
+                "staged-checksum-mismatch",
+                Some(format!("object carries {checksum}")),
+            )
+            .into());
+        }
+    }
+    let sha256_bytes: [u8; 32] = Sha256::digest(&canonical).into();
+    let sha256_hex = hex::encode(sha256_bytes);
+
+    // Read and transform the staged object again, streaming the canonical
+    // bytes into a PUT to `r2_key` that declares that size and digest.
+    let again = read_staged(store, source_id).await?;
+    let Some((again_bytes, _)) = again else {
+        return Ok(IngestResult::NothingStaged);
+    };
+    let again_canonical =
+        canonicalize_staged(&again_bytes, MAX_CANONICAL_BLOB_BYTES).map_err(tkp1_failure)?;
+    store
+        .put(
+            &r2_key,
+            BlobUpload::with_sha256(again_canonical, sha256_bytes),
+            "application/gzip",
+        )
+        .await?;
+    // Set ONLY on successful ingest, and only here: the registration
+    // upsert deliberately never overwrites sha256 (§1.2.10), and
+    // updated_at is set explicitly — no triggers (§1.2.11). ingested_at
+    // records this ingest, so a re-contribution moves it.
+    let updated = client
+        .execute(
+            "UPDATE sources SET sha256 = $1, ingested_at = now(), updated_at = now() WHERE id = $2",
+            &[&sha256_hex, &source_id],
+        )
+        .await?;
+    if updated != 1 {
+        return Err(IngestError::new("source-vanished", Some(source_id.to_string())).into());
+    }
+
+    if let Err(error) = store.delete(&staged_key(source_id)).await {
+        // The blob is stored and sha256 committed; the staged object will
+        // be picked up and deleted by the next poll.
+        eprintln!("ingest: staged delete failed for {source_id}, retrying next poll: {error}");
+    }
+    Ok(IngestResult::Ingested { sha256: sha256_hex })
+}
+
+fn is_source_id(source_id: &str) -> bool {
+    source_id.len() == 64
+        && source_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn staged_key_re() -> &'static Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^staging/([0-9a-f]{64})\.tkp1\.gz$").unwrap())
+}
+
+#[derive(Debug, Default)]
+pub struct PollSummary {
+    pub checked: usize,
+    pub ingested: usize,
+    pub failed: usize,
+    pub failures: Vec<(String, String)>,
+}
+
+/// One poll pass over the staging prefix. Per-source failures are
+/// collected, never thrown: one poisoned upload must not stall the rest.
+/// The listing is consumed one page at a time: a page is ingested before
+/// the next is fetched, so memory per poll is bounded by one page, not by
+/// the whole prefix. A LIST failure aborts the poll and propagates to the
+/// tick, which logs it as skipped/failed.
+pub async fn poll_staging_once(
+    store: &dyn BlobStore,
+    pool: &DbPool,
+) -> Result<PollSummary, R2Error> {
+    let mut summary = PollSummary::default();
+    let mut continuation: Option<String> = None;
+    loop {
+        let page = store
+            .list_page(STAGING_PREFIX, continuation.as_deref())
+            .await?;
+        for key in &page.keys {
+            let Some(captures) = staged_key_re().captures(key) else {
+                continue; // not a staged upload — leave it alone
+            };
+            let source_id = captures[1].to_string();
+            summary.checked += 1;
+            match ingest_staged_source(store, pool, &source_id).await {
+                Ok(IngestResult::Ingested { .. }) => summary.ingested += 1,
+                Ok(IngestResult::NothingStaged) => {}
+                Err(error) => {
+                    summary.failed += 1;
+                    summary.failures.push((source_id, error.to_string()));
+                }
+            }
+        }
+        match page.next_continuation_token {
+            Some(token) => continuation = Some(token),
+            None => break,
+        }
+    }
+    Ok(summary)
+}
+
+fn r2_error_code(message: &str) -> String {
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"<Code>([^<]*)</Code>").unwrap());
+    re.captures(message)
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| "no code".to_string())
+}
+
+/// The "or poll" trigger: runs `poll_staging_once` immediately and then
+/// every `interval_ms`. One poll at a time — a tick never overlaps the
+/// previous one. Returns `None` when the interval is 0 (disabled).
+/// The caller (`server::run`) owns the returned handle and drops it at
+/// shutdown.
+pub fn start_ingest_poller(state: Arc<AppState>) -> Option<JoinHandle<()>> {
+    let interval_ms = state.config.ingest_interval_ms;
+    if interval_ms == 0 {
+        return None;
+    }
+    let store = Arc::new(R2BlobStore::with_http_client(
+        r2_config(&state),
+        state.http_client.clone(),
+    ));
+    let pool = state.pool.clone();
+    Some(tokio::spawn(async move {
+        // tokio::time::interval ticks immediately on first poll, then
+        // every interval; the tick itself is awaited, so polls never overlap.
+        let mut timer = tokio::time::interval(Duration::from_millis(interval_ms));
+        let mut r2_server_errors_in_a_row: u32 = 0;
+        loop {
+            timer.tick().await;
+            match poll_staging_once(store.as_ref(), &pool).await {
+                Ok(summary) => {
+                    r2_server_errors_in_a_row = 0;
+                    if summary.checked > 0 {
+                        println!(
+                            "ingest poll: {} ingested, {} failed of {} staged",
+                            summary.ingested, summary.failed, summary.checked
+                        );
+                    }
+                    for (source_id, error) in &summary.failures {
+                        eprintln!("ingest failed for {source_id}: {error}");
+                    }
+                }
+                Err(error) => {
+                    let is_5xx =
+                        matches!(&error, R2Error::StoreFailed { status, .. } if *status >= 500);
+                    r2_server_errors_in_a_row = if is_5xx {
+                        r2_server_errors_in_a_row + 1
+                    } else {
+                        0
+                    };
+                    if is_5xx && r2_server_errors_in_a_row < R2_5XX_IN_A_ROW_FOR_ERROR {
+                        // R2 answers the odd 5xx; the next tick lists again.
+                        if let R2Error::StoreFailed {
+                            status,
+                            operation,
+                            message,
+                        } = &error
+                        {
+                            let code = r2_error_code(message);
+                            eprintln!(
+                                "ingest poll skipped: R2 {operation} answered HTTP {status} ({code}), next try in {interval_ms}ms"
+                            );
+                        }
+                    } else {
+                        eprintln!("ingest poll failed: {error}");
+                    }
+                }
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::store::{ListPage, StoredObject};
+    use crate::r2::client::CappedStream;
+    use crate::r2::transport::HttpResponse;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, R2Error>> + Send + 'a>>;
+    /// A staged object: its bytes plus the base64 SHA-256 it carries, if any.
+    type StagedObject = (Vec<u8>, Option<String>);
+
+    /// An in-memory blob store for worker tests: staged objects keyed by
+    /// their R2 key, plus a record of every PUT and DELETE.
+    struct StubStore {
+        objects: Mutex<HashMap<String, StagedObject>>,
+        puts: Mutex<Vec<(String, Vec<u8>)>>,
+        deletes: Mutex<Vec<String>>,
+        list_keys: Vec<String>,
+    }
+
+    impl StubStore {
+        fn new(list_keys: Vec<String>) -> Self {
+            StubStore {
+                objects: Mutex::new(HashMap::new()),
+                puts: Mutex::new(Vec::new()),
+                deletes: Mutex::new(Vec::new()),
+                list_keys,
+            }
+        }
+
+        fn stage(&self, key: &str, bytes: Vec<u8>, checksum: Option<String>) {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), (bytes, checksum));
+        }
+    }
+
+    impl BlobStore for StubStore {
+        fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+            let key = key.to_string();
+            Box::pin(async move {
+                let entry = self.objects.lock().unwrap().get(&key).cloned();
+                match entry {
+                    None => Ok(None),
+                    Some((bytes, checksum)) => {
+                        let body = HttpResponse::from_bytes(200, vec![], bytes).body;
+                        Ok(Some(StoredObject {
+                            body: CappedStream::new(body, key, MAX_CANONICAL_BLOB_BYTES),
+                            checksum_sha256: checksum,
+                        }))
+                    }
+                }
+            })
+        }
+
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            upload: BlobUpload,
+            _content_type: &'a str,
+        ) -> StoreFuture<'a, ()> {
+            let key = key.to_string();
+            let body = upload.body.clone();
+            Box::pin(async move {
+                self.puts.lock().unwrap().push((key, body));
+                Ok(())
+            })
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+            let key = key.to_string();
+            Box::pin(async move {
+                self.deletes.lock().unwrap().push(key);
+                Ok(())
+            })
+        }
+
+        fn list_page<'a>(
+            &'a self,
+            _prefix: &'a str,
+            _continuation_token: Option<&'a str>,
+        ) -> StoreFuture<'a, ListPage> {
+            let keys = self.list_keys.clone();
+            Box::pin(async move {
+                Ok(ListPage {
+                    keys,
+                    next_continuation_token: None,
+                })
+            })
+        }
+    }
+
+    fn staged_checksum(bytes: &[u8]) -> String {
+        BASE64_STANDARD.encode(Sha256::digest(bytes))
+    }
+
+    /// The worker end to end, against a stub store and a scratch database:
+    /// a staged upload is canonicalized, PUT at the canonical key, its
+    /// digest recorded, and the staged object deleted; the failure
+    /// contract holds for a checksum mismatch, a non-gzip upload, and an
+    /// unknown source. Needs the local Postgres the conformance suite
+    /// uses (`postgres:postgres@127.0.0.1:5432`); skipped anywhere else
+    /// so `cargo test` stays green without a database.
+    ///
+    /// The conformance ingest suite cannot exercise this path yet: its
+    /// setup signs in through `POST /auth/apple`, the auth builder's
+    /// route, which is not wired in this worktree.
+    #[tokio::test]
+    async fn ingest_worker_happy_path_and_failure_contract() {
+        let admin_url = "postgres://postgres:postgres@127.0.0.1:5432/postgres";
+        let (admin, admin_conn) =
+            match tokio_postgres::connect(admin_url, tokio_postgres::NoTls).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("skipping ingest worker test: no local postgres ({error})");
+                    return;
+                }
+            };
+        tokio::spawn(async move {
+            if let Err(error) = admin_conn.await {
+                eprintln!("postgres connection error: {error}");
+            }
+        });
+        if admin
+            .execute("DROP DATABASE IF EXISTS contrib_ingest_test", &[])
+            .await
+            .is_err()
+        {
+            eprintln!("skipping ingest worker test: cannot create a scratch database");
+            return;
+        }
+        admin
+            .execute("CREATE DATABASE contrib_ingest_test", &[])
+            .await
+            .unwrap();
+        let db_url = "postgres://postgres:postgres@127.0.0.1:5432/contrib_ingest_test";
+        let (db, db_conn) = tokio_postgres::connect(db_url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = db_conn.await;
+        });
+        db.execute(
+            "CREATE TABLE sources (id TEXT PRIMARY KEY, r2_key TEXT NOT NULL, \
+             sha256 TEXT, ingested_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+            &[],
+        )
+        .await
+        .unwrap();
+        let pool = crate::db::create_pool(db_url).unwrap();
+
+        let staged: &[u8] = include_bytes!("../../tests/fixtures/staged-small.gz");
+        let canonical: &[u8] = include_bytes!("../../tests/fixtures/canon-small.bin");
+        // The fixture canonicalizes to itself (3 frames @10 Hz), so the
+        // expected digest is the SHA-256 of the canonical fixture.
+        let expected_sha256 = hex::encode(Sha256::digest(canonical));
+        assert_eq!(
+            canonicalize_staged(staged, MAX_CANONICAL_BLOB_BYTES).unwrap(),
+            canonical
+        );
+
+        let good_id = "b".repeat(64);
+        let bad_checksum_id = "c".repeat(64);
+        let bad_gzip_id = "d".repeat(64);
+        let unknown_id = "e".repeat(64);
+        for id in [&good_id, &bad_checksum_id, &bad_gzip_id] {
+            db.execute(
+                "INSERT INTO sources (id, r2_key) VALUES ($1, $2)",
+                &[&id, &format!("poses/{id}.tkp1.gz")],
+            )
+            .await
+            .unwrap();
+        }
+        let store = StubStore::new(vec![
+            staging_key_for(&good_id),
+            "staging/not-a-source.txt".to_string(),
+        ]);
+        store.stage(
+            &staging_key_for(&good_id),
+            staged.to_vec(),
+            Some(staged_checksum(staged)),
+        );
+        store.stage(
+            &staging_key_for(&bad_checksum_id),
+            staged.to_vec(),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()),
+        );
+        store.stage(
+            &staging_key_for(&bad_gzip_id),
+            b"not gzip at all".to_vec(),
+            None,
+        );
+        store.stage(
+            &staging_key_for(&unknown_id),
+            staged.to_vec(),
+            Some(staged_checksum(staged)),
+        );
+
+        // The poll: one staged key ingested, the non-matching key ignored.
+        let summary = poll_staging_once(&store, &pool).await.unwrap();
+        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.ingested, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.failures.is_empty());
+
+        let row = db
+            .query_one(
+                "SELECT sha256, ingested_at IS NOT NULL AS ingested FROM sources WHERE id = $1",
+                &[&good_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            row.get::<_, Option<String>>("sha256").as_deref(),
+            Some(expected_sha256.as_str())
+        );
+        assert!(row.get::<_, bool>("ingested"));
+        {
+            let puts = store.puts.lock().unwrap();
+            assert_eq!(puts.len(), 1);
+            assert_eq!(puts[0].0, format!("poses/{good_id}.tkp1.gz"));
+            assert_eq!(puts[0].1, canonical);
+        }
+        {
+            let deletes = store.deletes.lock().unwrap();
+            assert_eq!(deletes.as_slice(), [staging_key_for(&good_id)]);
+        }
+
+        // A staged checksum mismatch fails: sha256 stays NULL, no PUT.
+        let error = ingest_staged_source(&store, &pool, &bad_checksum_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, IngestFailure::Ingest(ref e) if e.reason == "staged-checksum-mismatch"),
+            "{error}"
+        );
+        let row = db
+            .query_one(
+                "SELECT sha256 FROM sources WHERE id = $1",
+                &[&bad_checksum_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>("sha256"), None);
+
+        // A non-gzip upload fails the same way.
+        let error = ingest_staged_source(&store, &pool, &bad_gzip_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, IngestFailure::Ingest(ref e) if e.reason == "invalid-staged-blob"),
+            "{error}"
+        );
+
+        // A staged key with no source row fails as unknown-source.
+        let error = ingest_staged_source(&store, &pool, &unknown_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, IngestFailure::Ingest(ref e) if e.reason == "unknown-source"),
+            "{error}"
+        );
+    }
+}

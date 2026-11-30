@@ -33,7 +33,15 @@ const maskString = (text: string): string =>
     .replace(/\d{8}T\d{6}Z/g, "<amz-date>")
     .replace(/\d{8}(?=\/auto\/s3\/)/g, "<amz-date>")
     .replace(/[A-Za-z0-9_-]{40,}/g, "<token>")
-    .replace(/(127\.0\.0\.1|localhost):\d{2,5}/g, "$1:<port>")
+    .replace(/(127\.0\.0\.1|localhost)(:|%3A)\d{2,5}/gi, "$1$2<port>")
+    // The Apple authorization code's hex is sha256(randomSub)[0:8] and the
+    // refresh token embeds the random sub itself
+    // (`apple-refresh-001234.<32hex>.<4hex>-<seq>`); the test generates a
+    // fresh sub per run, so both legitimately differ. Mask them narrowly,
+    // keeping the deterministic `code-<seq>-` prefix and the sub's
+    // `001234.` prefix and sequence number.
+    .replace(/(code-\d+-)[0-9a-f]{8}/g, "$1<code-hex>")
+    .replace(/(001234\.)[0-9a-f]{32}(\.)[0-9a-f]{4}/g, "$1<sub>$2<sub>")
     .replace(/\b\d{13}\b/g, (digits) => (Math.abs(Number(digits) - NOW) < 3 * DAY ? "<epoch-ms>" : digits))
     .replace(/\b1\d{9}\b/g, (digits) => `<epoch-s:day ${Math.round(Number(digits) / 86_400)}>`);
 
@@ -117,6 +125,18 @@ const upstreamOf = (records: TranscriptRecord[]): Map<string, UpstreamRecord[]> 
   return groups;
 };
 
+/**
+ * The ingest poller's empty LIST: `GET /<bucket>?list-type=2&…&prefix=staging%2F`,
+ * the background check for staged blobs. The poller ticks every 100 ms, so
+ * how many of these a run makes depends on wall-clock time — the Rust run
+ * takes longer, so it ticks more — not on any server difference. The work a
+ * LIST triggers (GET staging, PUT poses, DELETE staging) is still compared,
+ * so a broken poller is still caught: no work calls, or a LIST whose query
+ * differs from this exact one (not filtered) that the other side lacks.
+ */
+const isPollerList = (r: UpstreamRecord): boolean =>
+  r.method === "GET" && r.path === "/turnip-conformance" && r.search === "list-type=2&max-keys=1000&prefix=staging%2F";
+
 export const compareTranscripts = (filter: string[] = []): { compared: number; problems: string[] } => {
   const list = (target: string) => {
     try {
@@ -160,9 +180,28 @@ export const compareTranscripts = (filter: string[] = []): { compared: number; p
     const [bunUp, rustUp] = [upstreamOf(bun), upstreamOf(rust)];
     for (const key of new Set([...bunUp.keys(), ...rustUp.keys()])) {
       const pick = (records: UpstreamRecord[] | undefined) => {
-        const calls = (records ?? []).map((r) => JSON.stringify(canonical({ call: `${r.method} ${r.path}`, search: r.search, body: r.body })));
+        // The poller's empty LISTs are timing-dependent background noise
+        // (see isPollerList): exclude them, compare the work they trigger.
+        const listed = (records ?? []).filter((r) => !isPollerList(r));
+        // Collapse a consecutive duplicate GET of the same staged blob.
+        // The poller re-attempts a staged blob that failed ingest on every
+        // tick until the test deletes it, so how many times it GETs a
+        // poisoned blob depends on wall-clock time (one more tick on the
+        // slower run = one more GET), not on a server difference. The first
+        // GET proves the poller attempted the blob. A re-ingest's second GET
+        // is NOT collapsed: the first ingest's PUT + DELETE sit between the
+        // two GETs, so they are not consecutive.
+        const list: UpstreamRecord[] = [];
+        for (const r of listed) {
+          const prev = list[list.length - 1];
+          if (
+            prev && r.method === "GET" && prev.method === "GET" && r.path === prev.path &&
+            r.path.startsWith("/turnip-conformance/staging/")
+          ) continue;
+          list.push(r);
+        }
+        const calls = list.map((r) => JSON.stringify(canonical({ call: `${r.method} ${r.path}`, search: r.search, body: r.body })));
         // The calls of one `unordered` window arrive in no fixed order: compare them sorted.
-        const list = records ?? [];
         for (let start = 0; start < list.length; ) {
           let end = start + 1;
           const window = list[start].unordered;

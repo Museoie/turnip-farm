@@ -124,6 +124,15 @@ today's date — compute dates from `new Date()` with local-time methods.
   `stack.upstream.hub.unordered(() => …)`: the diff then compares the calls
   that arrived meanwhile as a set, per host. Use it only where the Bun
   server's own order is racy, and say why in a comment.
+- The ingest poller's background calls are timing-dependent, so the
+  comparison (`conformance/compare.ts`) excludes them and compares the work
+  they trigger instead: the empty `GET /<bucket>?list-type=2&…&prefix=staging%2F`
+  LISTs (how many ticks fire depends on wall-clock time) and consecutive
+  duplicate GETs of the same staged blob (the poller re-attempts a blob
+  that failed ingest on every tick until the test deletes it). A LIST with
+  a different query, a blob the poller never attempts, and a re-ingest's
+  second GET (separated from the first by its PUT + DELETE) are all still
+  compared, so a broken poller is still caught.
 - Wait for background effects with `stack.waitFor(() => …)` or
   `stack.waitForLog(…)`, never with a fixed sleep. The one exception is the
   single refill wait in `ratelimit.test.ts`, which waits on a token
