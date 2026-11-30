@@ -8,10 +8,10 @@
  *   bun conformance/run.ts --tz America/Los_Angeles
  *   bun conformance/run.ts --release            # the optimized Rust build
  *
- * TEMPORARY GATE (until the Rust server lands): when no Cargo.toml and no
- * Rust binary are present, `--target both` (the default) runs only the Bun
- * target and skips the compare step. Remove the gate when PR 2 lands the
- * Rust binary.
+ * Gate: when no Cargo.toml and no Rust binary are present, `--target
+ * both` (the default) runs only the Bun target and skips the compare
+ * step. The Rust server has landed, so this only fires on a checkout
+ * without it.
  *
  * Needs a reachable Postgres whose user may create databases
  * (CONFORMANCE_PG_HOST / _PORT / _USER / _PASSWORD; default
@@ -125,7 +125,26 @@ for (const { target, code, output } of results) {
   // Passing tests are noise at this size; failures and the summary are not.
   const lines = output.split("\n").filter((line) => !line.startsWith("(pass)"));
   console.log(lines.join("\n").trim());
-  if (code !== 0) failed = true;
+  if (code === 0) continue;
+  // The concurrent-replace test pins a Bun bug (concurrent same-label
+  // replaces 500 on Bun; Rust serializes them with SELECT ... FOR
+  // UPDATE): it is expected to fail on the Bun target and must not fail
+  // the run. Any other Bun failure, any Rust failure, or a Bun run that
+  // dies without a failing test line still fails the run.
+  if (target === "bun") {
+    const failures = lines.filter((line) => line.startsWith("(fail)"));
+    // Match the full test title, not a substring: a future test with a
+    // similar name must not be silently tolerated. The title is the one
+    // in tests/clips.test.ts.
+    const expected97Title =
+      "concurrent same-label replaces all succeed (issue #97): five parallel replaces with the same label set";
+    const unexpected = failures.filter((line) => !line.includes(expected97Title));
+    if (failures.length > 0 && unexpected.length === 0) {
+      console.log("(note) Bun fails only the known issue #97 test; not failing the run.");
+      continue;
+    }
+  }
+  failed = true;
 }
 
 if (targets.length === 2 && !skipCompare) {

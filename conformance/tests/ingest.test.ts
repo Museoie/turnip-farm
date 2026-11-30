@@ -93,8 +93,11 @@ describe("ingest", () => {
     expect(decoded.frameCount).toBe(10);
     expect(decoded.sourceSampleRateHz).toBe(10);
     for (let i = 0; i < 10; i++) expect(Buffer.from(decoded.frames[i]!).equals(input.frames[i]!)).toBe(true);
-    expect(stack.upstream.r2.get(`staging/${sourceId}.tkp1.gz`)).toBeUndefined();
+    // Wait for the poll cycle to finish before asserting the staged blob
+    // is gone: the DELETE lands after the DB update that waitIngested
+    // waits on, so checking immediately after it is racy.
     await stack.waitForLog("ingest poll: 1 ingested, 0 failed of 1 staged", { count: pollsBefore + 1 });
+    expect(stack.upstream.r2.get(`staging/${sourceId}.tkp1.gz`)).toBeUndefined();
   });
 
   test("30 Hz resamples to 10 Hz: floor((n-1)/30*10)+1 frames, endpoints preserved", async () => {

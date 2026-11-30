@@ -9,6 +9,12 @@ The API is stateless in the deployment sense (`docs/BACKEND_DESIGN.md`
 $15–30/month, including a later cutover to managed Postgres by swapping
 `DATABASE_URL`.
 
+There is also a Rust-server image (`Dockerfile.rust`): it builds the
+Rust server (`src/server-rust`) plus the client into the same `build/`
+layout as the Bun image. CI builds it but never pushes it, and CD does
+not deploy it — production runs the Bun image (`Dockerfile`) until a
+Rust cutover is decided.
+
 ## 0. Before the first deployment — blockers
 
 These are decisions, not tasks. They land **before** the first deploy:

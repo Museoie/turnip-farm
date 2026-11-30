@@ -8,7 +8,9 @@ semantics, the training-data export pattern, and the full REST API, at a
 level of detail intended to be implementable without guessing. Companion
 documents: the pose wire-format specification (`POSE_FORMAT.md`); the iOS
 contribution design and the ML training design are specified separately.
-Stack: Bun + TypeScript + Postgres + R2, per the master plan.
+Stack: Bun + TypeScript + Postgres + R2, per the master plan — with the
+server ported to Rust (`src/server-rust`), proven against the Bun
+server by the conformance suite (`conformance/README.md`).
 
 ## 1. Design decisions
 
@@ -390,6 +392,27 @@ Two departures from the master plan's label draft follow from this:
     a pair carries two names and nothing about a clip, a source or a
     pose. *(Judgment calls: maintainer-applied rather than automatic at
     a threshold of accounts, and the candidates' 30 days.)*
+30. **Rust backend, conformance-first, with a 64 MiB memory budget.**
+    The server is ported to Rust (`src/server-rust`), serving the same
+    HTTP API against the same schema as the Bun server. The port is
+    proven by the conformance suite (`conformance/`), which runs the
+    same tests against both backends and compares the transcripts; the
+    Bun server stays as the reference. The Rust server's memory budget
+    is 64 MiB for realistic workloads: the machine-driven jobs that
+    each hold tens of MiB at their caps — an export page and one
+    source's ingest — take turns through a single slot so their peaks
+    never add up, staged blobs are capped at 64 MiB, and the server
+    allocates with mimalloc, which hands freed memory back to the
+    system. Known exception: a 200,000-frame ingest still exceeds the
+    budget (about 90–105 MiB measured, against about 350 MiB before the
+    streaming rewrite; Bun measures about 125–170 MiB there) because
+    the staged bytes (27 MB) and the canonical gzip (27 MB) are both
+    held whole. `canonicalize_staged` streams the transform itself —
+    gunzipping one frame at a time and emitting canonical plain bytes
+    into 64 KiB deflate blocks, byte-identical output — and the worker
+    canonicalizes once and reuses those bytes as the PUT body, so the
+    peak is the two blobs plus the server baseline, not several copies
+    of each.
 
 ## 2. Conventions
 
