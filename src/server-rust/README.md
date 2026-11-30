@@ -32,7 +32,9 @@ pub struct AppState {
     pub pool: DbPool,                 // deadpool-postgres pool; no migrations
     pub http_client: reqwest::Client, // rustls, system proxy (HTTPS_PROXY)
     pub limits: RateLimits,           // the four token buckets
-    pub jwks_cache: RwLock<JwksCache>, // reserved for the auth builder
+    pub jwks_cache: RwLock<JwksCache>, // Apple identity-token JWKS, merged by kid
+    pub notification_jwks_cache: RwLock<JwksCache>, // Apple notification JWKS (separate)
+    pub admin_authenticator: Arc<dyn AdminAuthenticator>, // admin-session lookup
 }
 ```
 
@@ -46,9 +48,14 @@ pub struct AppState {
   `HTTPS_PROXY` (the conformance harness points it at a CONNECT proxy for
   Apple/R2/the auth service), and with the system roots, so it trusts the
   harness CA through `SSL_CERT_FILE`.
-- `jwks_cache` is a slot the auth builder owns: it fetches and refreshes
-  the Apple/admin JWKS into it; the foundation only reserves it so the
-  cache is shared across requests.
+- `jwks_cache` holds the Apple identity-token JWKS (fetched on first use,
+  merged by `kid`, so the admin auth service's keys survive an Apple
+  refresh). Apple server-to-server notifications use the separate
+  `notification_jwks_cache` — one cache per verifier, as Bun creates one
+  `createRemoteJWKSet` per verifier.
+- `admin_authenticator` is the admin-session lookup the `/api/admin/*`
+  routes use (`AuthAdminAuthenticator`, which delegates to
+  `require_admin_session` in `auth::admin`).
 
 ## Adding a route
 
@@ -140,9 +147,69 @@ stops accepting connections, lets in-flight requests finish (hyper's
 graceful shutdown closes idle keep-alive connections), closes the pool,
 and exits 0.
 
-Not started here, deliberately: the retention job and the ingest poller.
-The route builders / integration wire them (they need the routes and the
-stores to exist first).
+`server::run()` also runs the retention job once before listening, then
+starts the retention loop and the ingest poller (see
+`pipeline::retention` and `ingest::worker`). On SIGTERM the retention
+timer is cleared and the poller stops before the pool closes.
+
+## Canonical gzip
+
+The canonical pose blob (`ingest::tkp1::canonical_gzip`) is one gzip
+member, mtime 0, the payload deflated in 64 KiB blocks: each block is
+compressed by a FRESH deflate stream and sync-flushed (`Z_SYNC_FLUSH`),
+then a final empty finished block, CRC-32 and size trailer.
+
+The fresh-compressor-per-block choice is load-bearing for byte
+identity: Bun's `deflateRawSync` creates a new zlib context per call,
+and only the `zlib-ng` flate2 backend at the default level 6 matches
+its bytes — miniz_oxide and stock zlib produce different bytes. That is
+why `Cargo.toml` pins `flate2` with `features = ["zlib-ng"]`; do not
+switch backends. A future zlib-ng version drift fails the byte-exact
+unit tests in `tkp1.rs` first — the conformance suite itself only
+requires the framing properties plus decoded-content equality.
+
+## Deliberate divergences from Bun
+
+All behaviour-preserving: the answers are the same, the shape differs.
+
+- **R2:** `presign_put` / `presign_get` use 900 s, as `presign.ts`;
+  the 60 s expiry applies only to the `get_stream` / `delete_object`
+  paths. `content-length` is not added to the signed headers on PUT;
+  reqwest sets it from the sized body, so the wire bytes are identical.
+  `BlobUpload` has no `size` field — the body is a `Vec<u8>`, so
+  `size == body.len()` by construction. `canonicalize_staged` is batch,
+  not streaming: the caller already caps the staged download at 64 MiB,
+  so the batch form has the same memory bound. Clock injection is a
+  `fn() -> DateTime<Utc>` (`with_clock`); production uses `Utc::now`.
+- **Auth:** the JWKS cache is shared between Apple and the admin auth
+  service and merges by `kid`, so the auth service's keys survive an
+  Apple refresh; a fetch failure on a fresh process is 500, a refetch
+  that still doesn't know the `kid` is 401. The Apple client secret is
+  minted per call (ES256, `exp` = `iat` + 300 s). Error mapping follows
+  `src/auth/apple.ts`: exchange `invalid_grant` → 401, other 4xx → 500,
+  5xx/unreachable/timeout → 503. Sessions: 90-day expiry, sliding at
+  most once a day, `last_active_at` touched at most hourly. Account
+  deletion runs revoke-then-delete in order; revoke 503 aborts with
+  nothing deleted.
+- **Contrib:** blob verification holds the slot across the whole fetch
+  (`get_stream` + collect + SHA-256), so the 11th concurrent submission
+  still answers 429. Export reads the page into `Vec<Value>` (bounded
+  by the 10,000-row page limit) before serializing, and answers
+  `Content-Type: application/json;charset=utf-8`. The `since` cursor
+  decode accepts padded base64url too. Report `reason` trimming uses
+  Rust's Unicode `trim`, the same as JS `trim`.
+- **Pipeline:** pose streaming buffers, then sends — the body type
+  cannot carry a stream error, so the capped R2 stream (≤64 MiB,
+  admin-only) is collected first and sent as a single chunk. Model
+  publish consumes every staged page for the version. Model
+  descriptors/metrics are stored as jsonb strings (double-encoded
+  through `::text::jsonb`), matching what bun:sql stores; quarantine
+  metrics use the opposite cast, so null metrics is the jsonb value
+  `null`, not SQL NULL. tokio-postgres binding rules: bind JSON as text
+  through `::text::jsonb` and timestamps as text through
+  `::text::timestamptz`; `INTERVAL '1 day' * $n` takes an `f64`, `LIMIT
+  $n` takes an `i64`, and `max(taxonomy_version) + 1` reads as
+  `Option<i32>`.
 
 ## Environment
 

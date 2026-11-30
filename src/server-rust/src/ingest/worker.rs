@@ -128,7 +128,14 @@ async fn read_staged(
     store: &dyn BlobStore,
     source_id: &str,
 ) -> Result<Option<(Vec<u8>, Option<String>)>, IngestFailure> {
-    let staged = store.get(&staged_key(source_id)).await?;
+    // A declared-length over-cap on the staged GET is an ingest failure,
+    // not a raw R2 error: route it through `ingest_failure` so the poll
+    // logs `ingest failed [staged-too-large]`, the same as a staged blob
+    // that expands past the cap while being collected below.
+    let staged = store
+        .get(&staged_key(source_id))
+        .await
+        .map_err(|error| ingest_failure(error, source_id))?;
     let Some(staged) = staged else {
         return Ok(None);
     };
@@ -349,7 +356,10 @@ pub fn start_ingest_poller(state: Arc<AppState>) -> Option<JoinHandle<()>> {
     Some(tokio::spawn(async move {
         // tokio::time::interval ticks immediately on first poll, then
         // every interval; the tick itself is awaited, so polls never overlap.
+        // Missed ticks are skipped, not burst: after a long ingest the
+        // missed LIST polls must not fire back to back.
         let mut timer = tokio::time::interval(Duration::from_millis(interval_ms));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut r2_server_errors_in_a_row: u32 = 0;
         loop {
             timer.tick().await;
@@ -497,6 +507,60 @@ mod tests {
         BASE64_STANDARD.encode(Sha256::digest(bytes))
     }
 
+    /// A store whose staged GET always fails over-cap: the conformance
+    /// fake cannot send a Content-Length, so the declared-length
+    /// `staged-too-large` path is only reachable through a store like this.
+    struct TooLargeStore;
+
+    impl BlobStore for TooLargeStore {
+        fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+            let key = key.to_string();
+            Box::pin(async move {
+                Err(R2Error::blob_too_large(key, MAX_CANONICAL_BLOB_BYTES))
+            })
+        }
+
+        fn put<'a>(
+            &'a self,
+            _key: &'a str,
+            _upload: BlobUpload,
+            _content_type: &'a str,
+        ) -> StoreFuture<'a, ()> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn delete<'a>(&'a self, _key: &'a str) -> StoreFuture<'a, ()> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn list_page<'a>(
+            &'a self,
+            _prefix: &'a str,
+            _continuation_token: Option<&'a str>,
+        ) -> StoreFuture<'a, ListPage> {
+            Box::pin(async move {
+                Ok(ListPage {
+                    keys: Vec::new(),
+                    next_continuation_token: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_staged_maps_a_too_large_staged_get_to_ingest_failure() {
+        let id = "a".repeat(64);
+        let error = read_staged(&TooLargeStore, &id).await.unwrap_err();
+        assert!(
+            matches!(error, IngestFailure::Ingest(ref e) if e.reason == "staged-too-large"),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("ingest failed [staged-too-large]: staging/{id}.tkp1.gz exceeds 67108864 bytes")
+        );
+    }
+
     /// The worker end to end, against a stub store and a scratch database:
     /// a staged upload is canonicalized, PUT at the canonical key, its
     /// digest recorded, and the staged object deleted; the failure
@@ -506,8 +570,7 @@ mod tests {
     /// so `cargo test` stays green without a database.
     ///
     /// The conformance ingest suite cannot exercise this path yet: its
-    /// setup signs in through `POST /auth/apple`, the auth builder's
-    /// route, which is not wired in this worktree.
+    /// setup signs in through `POST /auth/apple`, the auth route.
     #[tokio::test]
     async fn ingest_worker_happy_path_and_failure_contract() {
         let admin_url = "postgres://postgres:postgres@127.0.0.1:5432/postgres";

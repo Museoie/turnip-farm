@@ -20,7 +20,12 @@ manifest and source reads carry impact feedback, validation leakage
 becomes a measured risk, and Rev 4's unlinking is kept with recorded
 reopen triggers. Rev 6 (2026-11, the privacy plan) reverses the 30-day
 unlink: the account link lasts until the account is deleted, by the
-user or after 24 months idle, and consent is recorded on the farm.*
+user or after 24 months idle, and consent is recorded on the farm.
+Rev 7 (2026-11, the Rust rewrite) ports the farm backend to Rust,
+conformance-first: the suite in `conformance/` pins the Bun server's
+HTTP behaviour, then the Rust server must answer identically. The Bun
+server stays as the reference implementation and the fallback image
+(`Dockerfile`); the Rust image is `Dockerfile.rust`.*
 
 This document is the master plan for `turnip-farm` (backend + dataset) and
 `turnip-ml` (training), and the contract they hold with `turnip-ios`.
@@ -342,8 +347,11 @@ session is ~122 KB.
 
 ## 4. API (farm)
 
-Bun + TypeScript + Postgres (unchanged stack). Auth via Sign in with
-Apple (unchanged contract). `sources.id` is the §1 SHA-256 hex digest;
+Bun + TypeScript + Postgres, with the server ported to Rust
+(`src/server-rust`): the Rust server serves the same HTTP API against
+the same schema, proven by the conformance suite (`conformance/`),
+which runs the same tests against both backends and compares the
+transcripts. Auth via Sign in with Apple (unchanged contract). `sources.id` is the §1 SHA-256 hex digest;
 `clip_id`s are client-minted UUIDs; every write is an upsert on ID
 match.
 

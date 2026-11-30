@@ -343,20 +343,28 @@ fn parse_disclosure_version(raw: Option<&str>) -> Option<u32> {
 fn parse_refresh_token_key(raw: &str) -> Option<[u8; 32]> {
     use base64::Engine;
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
-        || !trimmed
-            .trim_end_matches('=')
+    if trimmed.is_empty() {
+        return None;
+    }
+    // The shape check mirrors the Bun regex (`^[A-Za-z0-9+/]+={0,2}$`):
+    // base64 characters, then at most two `=` padding characters.
+    let unpadded = trimmed.trim_end_matches('=');
+    if unpadded.is_empty()
+        || !unpadded
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
-        || trimmed.len() % 4 != 0
+        || trimmed.len() - unpadded.len() > 2
     {
         return None;
     }
+    // Bun's `Buffer.from` accepts missing padding, so an unpadded
+    // 43-char key is valid there; pad it back before the strict decode.
+    let mut padded = unpadded.to_string();
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
+        .decode(padded)
         .ok()?;
     if bytes.len() == 32 {
         let mut key = [0u8; 32];
@@ -412,7 +420,7 @@ pub fn parse_interval_ms(raw: Option<&str>, default_ms: u64) -> u64 {
 /// Whether `pem` is a valid ES256 (P-256) PKCS#8 private key: the PEM shape
 /// check in `load_config` only proves the header; this parses the DER the
 /// way importing the key would, without keeping any key material around.
-/// The auth builder imports the key for real when it needs to sign.
+/// `auth` imports the key for real when it needs to sign.
 pub fn is_valid_es256_pkcs8(pem: &str) -> bool {
     let body: String = pem
         .lines()
@@ -637,6 +645,27 @@ mod tests {
     }
 
     #[test]
+    fn refresh_token_key_accepts_missing_padding() {
+        // 32 bytes base64-encode to 44 chars with one `=`; the unpadded
+        // 43-char form boots on Bun, so it must boot here too.
+        let padded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [7u8; 32],
+        );
+        assert_eq!(padded.len(), 44);
+        let unpadded = padded.trim_end_matches('=').to_string();
+        assert_eq!(unpadded.len(), 43);
+        let mut env = valid_env();
+        env.insert("APPLE_REFRESH_TOKEN_KEY".to_string(), unpadded);
+        let config = load_config(&env).expect("the unpadded key loads");
+        assert_eq!(config.apple.refresh_token_key, [7u8; 32]);
+        // A body whose length is 1 mod 4 can never decode, padded or not.
+        let mut env = valid_env();
+        env.insert("APPLE_REFRESH_TOKEN_KEY".to_string(), "AAAAA".to_string());
+        assert!(load_config(&env).is_err());
+    }
+
+    #[test]
     fn partial_auth_set_names_the_missing_variables() {
         let mut env = valid_env();
         env.insert("AUTH_ISSUER".to_string(), "https://auth.example.test".to_string());
@@ -716,7 +745,7 @@ mod tests {
 
     #[test]
     fn interval_values_above_the_timer_cap_fall_back_to_the_default() {
-        // The #96 fix: a value above 2^31-1 ms would fire every millisecond
+        // A value above 2^31-1 ms would fire every millisecond
         // as a timer, so it falls back instead of being honoured.
         assert_eq!(parse_interval_ms(Some("2147483647"), 30_000), 2_147_483_647);
         assert_eq!(parse_interval_ms(Some("2147483648"), 30_000), 30_000);

@@ -10,11 +10,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
+use futures::FutureExt;
 use http::header::{CONNECTION, CONTENT_LENGTH};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
@@ -52,6 +55,18 @@ pub const MAX_MODELS_BODY_BYTES: usize = 128 * 1024;
 /// The body cap on `POST /api/quarantine` (`MAX_QUARANTINE_BODY_BYTES`).
 pub const MAX_QUARANTINE_BODY_BYTES: usize = 1024 * 1024;
 
+/// How long a client has to send request headers, and how long an idle
+/// keep-alive connection is held before it is closed — `Bun.serve` closes
+/// idle connections after 10 s by default. This is a header-read timeout,
+/// not a handler timeout: a request whose handler runs long (a poll the
+/// client waits on) is unaffected once its headers are in.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a request body has to arrive in full once its headers are in.
+/// A body that trickles past this deadline is answered 408 and the
+/// connection closed, instead of holding the read open indefinitely.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ---------------------------------------------------------------------------
 // AppState
 // ---------------------------------------------------------------------------
@@ -85,8 +100,8 @@ impl RateLimits {
     }
 }
 
-/// The cached JWKS for the auth builder (Apple + the admin auth service).
-/// The auth builder owns the fetch/refresh logic; the foundation only
+/// The cached JWKS for Apple + the admin auth service.
+/// `auth` owns the fetch/refresh logic; this struct only
 /// reserves the slot so the cache is shared across requests instead of
 /// fetched per request.
 #[derive(Default)]
@@ -118,11 +133,11 @@ pub struct AppState {
     /// transcript would differ. The admin auth service does not use
     /// either slot (it has its own JWKS handling in `auth_client.rs`).
     pub notification_jwks_cache: RwLock<JwksCache>,
-    /// The admin-session lookup the pipeline builder's `/api/admin/*`
+    /// The admin-session lookup the `/api/admin/*`
     /// routes use (`authenticateAdmin` in `src/auth/admin.ts`): the
-    /// refresh-capable implementation from the auth builder
+    /// refresh-capable implementation
     /// (`AuthAdminAuthenticator`, which delegates to
-    /// `require_admin_session`). The pipeline builder's DB-only
+    /// `require_admin_session`). The DB-only
     /// `DbAdminAuthenticator` is the fallback it ships, not the one
     /// wired here — a due re-check must refresh, not answer as if the
     /// auth service were unreachable.
@@ -199,8 +214,7 @@ impl Route {
     }
 }
 
-/// The routes. Route builders add their entries here; the foundation ships
-/// only `GET /healthz` — the API routes 404 until their builders land.
+/// The routes.
 pub fn routes() -> Vec<Route> {
     vec![
         Route {
@@ -210,7 +224,7 @@ pub fn routes() -> Vec<Route> {
                 json_response(StatusCode::OK, json!({ "status": "ok" }))
             }),
         },
-        // Apple auth (auth builder): sign-in, sign-out, Apple
+        // Apple auth: sign-in, sign-out, Apple
         // notifications, account deletion.
         Route {
             method: Method::POST,
@@ -232,7 +246,7 @@ pub fn routes() -> Vec<Route> {
             pattern: &["api", "account"],
             handler: handler(crate::auth::account::handle_delete_account),
         },
-        // Admin OIDC (auth builder): login, callback, logout, events,
+        // Admin OIDC: login, callback, logout, events,
         // session.
         Route {
             method: Method::GET,
@@ -259,7 +273,7 @@ pub fn routes() -> Vec<Route> {
             pattern: &["api", "admin", "session"],
             handler: handler(crate::auth::admin::handle_admin_session),
         },
-        // Contrib (contrib builder): consent, sources, clips, labels,
+        // Contrib: consent, sources, clips, labels,
         // reports.
         Route {
             method: Method::POST,
@@ -316,7 +330,7 @@ pub fn routes() -> Vec<Route> {
             pattern: &["api", "reports"],
             handler: handler(crate::contrib::reports::handle_post_report),
         },
-        // Pipeline / admin (pipeline builder): taxonomy, models, stats,
+        // Pipeline / admin: taxonomy, models, stats,
         // quarantine, admin sources, holdout, synonyms, merges. The
         // holdout PUT/DELETE share one handler with a `bool`.
         Route {
@@ -524,10 +538,28 @@ fn rate_limit_response(
     path: &str,
 ) -> Option<Response<Body>> {
     let peer = peer.map(|addr| addr.ip().to_string());
-    let forwarded_for = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok());
-    let client = client_address(peer.as_deref(), forwarded_for, &state.limits.trusted_proxies);
+    // Join every X-Forwarded-For line with ", ", in order, before the
+    // trusted-proxy walk: a client or proxy may send the header on
+    // repeated lines, and the walk reads the entries right to left.
+    let mut forwarded_for = String::new();
+    for value in headers.get_all("x-forwarded-for") {
+        if let Ok(text) = value.to_str() {
+            if !forwarded_for.is_empty() {
+                forwarded_for.push_str(", ");
+            }
+            forwarded_for.push_str(text);
+        }
+    }
+    let forwarded_for = if forwarded_for.is_empty() {
+        None
+    } else {
+        Some(forwarded_for)
+    };
+    let client = client_address(
+        peer.as_deref(),
+        forwarded_for.as_deref(),
+        &state.limits.trusted_proxies,
+    );
     let check = |bucket: &TokenBucket| -> Option<Response<Body>> {
         if bucket.take(&client) {
             None
@@ -575,6 +607,19 @@ fn too_large_response() -> Response<Body> {
     response
 }
 
+/// The bare 408 for a body that does not arrive within
+/// `BODY_READ_TIMEOUT`: empty body, `connection: close`, no farm error
+/// shape.
+fn body_timeout_response() -> Response<Body> {
+    let mut response = Response::new(empty());
+    *response.status_mut() = StatusCode::REQUEST_TIMEOUT;
+    response.headers_mut().insert(
+        CONNECTION,
+        HeaderValue::from_static("close"),
+    );
+    response
+}
+
 enum BodyRead {
     TooLarge,
     Failed,
@@ -606,6 +651,22 @@ async fn handle_request(
     request: HyperRequest<Incoming>,
 ) -> Result<Response<Body>, std::convert::Infallible> {
     let (parts, body) = request.into_parts();
+    let path = normalize_path(parts.uri.path());
+    // The per-IP rate limit runs before the body is read: a request over
+    // its bucket is refused without buffering up to 1 MiB of body first.
+    // Authentication stays in the handlers — each route authenticates a
+    // different way (client bearer, admin session, Apple token) and runs
+    // before it parses the body, so moving it ahead of the read would
+    // duplicate every handler's auth and run it twice. The body read
+    // itself stays at the 1 MiB global cap for the same reason: handlers
+    // enforce their route cap (64 KiB / 128 KiB / 1 MiB) with a 422 after
+    // authenticating, so answering over-cap at the server layer would flip
+    // unauthenticated + over-cap requests from 401 to 422.
+    if let Some(response) =
+        rate_limit_response(&state, peer, &parts.headers, &parts.method, &path)
+    {
+        return Ok(response);
+    }
     // A declared length over the cap is a 413 without reading the body.
     if let Some(length) = parts
         .headers
@@ -617,30 +678,37 @@ async fn handle_request(
             return Ok(too_large_response());
         }
     }
-    let body = match read_body_capped(body).await {
-        Ok(body) => body,
-        Err(BodyRead::TooLarge) => return Ok(too_large_response()),
-        Err(BodyRead::Failed) => return Ok(ApiError::internal().into_response()),
+    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, read_body_capped(body)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(BodyRead::TooLarge)) => return Ok(too_large_response()),
+        Ok(Err(BodyRead::Failed)) => return Ok(ApiError::internal().into_response()),
+        Err(_) => return Ok(body_timeout_response()),
     };
-    let path = normalize_path(parts.uri.path());
-    if let Some(response) =
-        rate_limit_response(&state, peer, &parts.headers, &parts.method, &path)
+    let request = Request {
+        method: parts.method,
+        path,
+        query: parts.uri.query().unwrap_or("").to_string(),
+        headers: parts.headers,
+        peer,
+        body,
+        params: HashMap::new(),
+    };
+    // A handler panic answers 500 instead of resetting the connection:
+    // the dispatch future is caught here, so a panic in a handler is a
+    // response, never a dropped connection.
+    let method = request.method.clone();
+    let path = request.path.clone();
+    let response = match AssertUnwindSafe(dispatch(state, request))
+        .catch_unwind()
+        .await
     {
-        return Ok(response);
-    }
-    Ok(dispatch(
-        state,
-        Request {
-            method: parts.method,
-            path,
-            query: parts.uri.query().unwrap_or("").to_string(),
-            headers: parts.headers,
-            peer,
-            body,
-            params: HashMap::new(),
-        },
-    )
-    .await)
+        Ok(response) => response,
+        Err(_) => {
+            eprintln!("handler panicked for {method} {path}");
+            ApiError::internal().into_response()
+        }
+    };
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +749,20 @@ impl InFlight {
     }
 }
 
+/// Decrements the in-flight count when dropped, so the count cannot leak
+/// when a connection task panics or is cancelled mid-request: shutdown's
+/// `wait_until_empty` would otherwise wait forever and every later
+/// SIGTERM would hit the SIGKILL grace timeout.
+struct InFlightGuard {
+    in_flight: Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.done();
+    }
+}
+
 /// Starts the server the way production starts it: reads the config (exits
 /// 1 with `Invalid configuration:\n  - ...` when it is invalid), builds
 /// the pool and the HTTP client, runs the retention job once, starts the
@@ -714,7 +796,7 @@ pub async fn run() -> anyhow::Result<()> {
     });
     // Bun awaits the retention run before listening (`src/index.ts`), then
     // repeats on a timer — mirror that order exactly. The idle-account
-    // deleter is the auth builder's `delete_idle_accounts`. The Arc is
+    // deleter is `auth`'s `delete_idle_accounts`. The Arc is
     // typed as the trait object so both the borrow (startup run) and the
     // move (the loop) coerce.
     let idle_deleter: Arc<dyn crate::pipeline::retention::IdleAccountDeleter> =
@@ -765,17 +847,29 @@ pub async fn run() -> anyhow::Result<()> {
                 let mut conn_shutdown = shutdown_tx.subscribe();
                 in_flight.add();
                 tokio::spawn(async move {
+                    // Held for the whole task: the count is decremented on
+                    // every exit path, including a panic or cancellation.
+                    let _in_flight_guard = InFlightGuard { in_flight };
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |request| {
                         let state = Arc::clone(&state);
                         handle_request(state, Some(peer), request)
                     });
-                    let connection =
-                        http1::Builder::new().serve_connection(io, service);
+                    let connection = http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::default())
+                        .header_read_timeout(IDLE_TIMEOUT)
+                        .serve_connection(io, service);
                     tokio::pin!(connection);
                     let mut shutdown_fired = false;
                     tokio::select! {
-                        _ = &mut connection => {}
+                        result = &mut connection => {
+                            // The connection's own error (a client reset,
+                            // a malformed request) used to be discarded
+                            // here, hiding why connections died; log it.
+                            if let Err(error) = result {
+                                eprintln!("connection error: {error}");
+                            }
+                        }
                         _ = conn_shutdown.changed() => {
                             shutdown_fired = true;
                             connection.as_mut().graceful_shutdown();
@@ -789,7 +883,6 @@ pub async fn run() -> anyhow::Result<()> {
                             eprintln!("connection error: {error}");
                         }
                     }
-                    in_flight.done();
                 });
             }
         }

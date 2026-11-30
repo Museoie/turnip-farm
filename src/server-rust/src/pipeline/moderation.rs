@@ -1,5 +1,5 @@
 //! Maintainer moderation (`src/moderation.ts`, BACKEND_DESIGN.md §1.2.16,
-//! §1.2.17, §8; master plan §6; issue #11). Nothing here is reachable over
+//! §1.2.17, §8; master plan §6). Nothing here is reachable over
 //! HTTP: the admin endpoints never resolve a source to an account, and the
 //! account-block CLI runs against the database directly.
 //!

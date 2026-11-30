@@ -8,10 +8,10 @@
  *   bun conformance/run.ts --tz America/Los_Angeles
  *   bun conformance/run.ts --release            # the optimized Rust build
  *
- * TEMPORARY GATE (until the Rust server lands): when no Cargo.toml and no
- * Rust binary are present, `--target both` (the default) runs only the Bun
- * target and skips the compare step. Remove the gate when PR 2 lands the
- * Rust binary.
+ * Gate: when no Cargo.toml and no Rust binary are present, `--target
+ * both` (the default) runs only the Bun target and skips the compare
+ * step. The Rust server has landed, so this only fires on a checkout
+ * without it.
  *
  * Needs a reachable Postgres whose user may create databases
  * (CONFORMANCE_PG_HOST / _PORT / _USER / _PASSWORD; default

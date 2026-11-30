@@ -1,4 +1,4 @@
-//! Public vocabulary (`src/taxonomy.ts`, BACKEND_DESIGN.md §7.3; issue #32).
+//! Public vocabulary (`src/taxonomy.ts`, BACKEND_DESIGN.md §7.3).
 //! `GET /api/taxonomy/current` — the farm's current vocabulary, independent
 //! of any model, so the app can suggest and group names before the first
 //! promotion and pick up curation between promotions. Public: no session

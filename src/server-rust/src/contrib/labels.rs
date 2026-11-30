@@ -676,6 +676,10 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
         return ApiError::internal().into_response();
     }
     drop(_heavy);
+    // Release the transaction's checkout before the taxonomy and
+    // contributor reads below: they check out a second connection, and
+    // holding this one across them would hold two at once.
+    drop(client);
 
     // The whole label_taxonomy table, not just the versions present in rows.
     let client = match pool_client(state).await {

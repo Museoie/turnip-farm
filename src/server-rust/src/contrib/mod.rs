@@ -326,6 +326,21 @@ pub struct BlobSlotGuard {
     _permit: OwnedSemaphorePermit,
 }
 
+/// A held place in the blob-verification wait list; dropping it gives the
+/// place back. The wait runs behind an `.await`, so a disconnected client
+/// can drop this future mid-wait — the decrement must happen on drop, not
+/// after the wait returns, or the counter would leak and the queue would
+/// shrink by one slot per cancelled wait.
+struct WaitingGuard {
+    slots: &'static BlobSlots,
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.slots.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Takes a blob-verification slot, in arrival order, waiting behind at
 /// most `BLOB_VERIFICATION_QUEUED` others. `Err(())` when every slot is
 /// taken and the wait list is full — the caller answers 429 with
@@ -339,8 +354,8 @@ pub async fn take_blob_verification_slot() -> Result<BlobSlotGuard, ()> {
         slots.waiting.fetch_sub(1, Ordering::SeqCst);
         return Err(());
     }
+    let _waiting = WaitingGuard { slots };
     let acquired = std::sync::Arc::clone(&slots.permits).acquire_owned().await;
-    slots.waiting.fetch_sub(1, Ordering::SeqCst);
     match acquired {
         Ok(permit) => Ok(BlobSlotGuard { _permit: permit }),
         // The semaphore only closes at shutdown, when no request is served.

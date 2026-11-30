@@ -139,6 +139,7 @@ db/
   testing.ts       helpers for tests that need a database
 docs/              design documents (see above)
 Dockerfile         the production image (see Deployment)
+Dockerfile.rust    the Rust-server image (built by CI, never pushed or deployed)
 .github/workflows/ CI: install, migrate, re-run newest migration, typecheck, test, build,
                    and build the image; CD: publish the image and deploy it once CI
                    passes on main
@@ -283,7 +284,11 @@ exits with status 1 and lists every problem at once.
 ## Deployment
 
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the production runbook. The
-farm also ships as a Docker image, built from the `Dockerfile`:
+farm also ships as a Docker image, built from the `Dockerfile`. There is
+a second image, built from `Dockerfile.rust`, with the Rust server
+(`src/server-rust`) in place of the Bun bundle and the same `build/`
+layout; CI builds it but never pushes it, and CD does not deploy it —
+production runs the Bun image until a Rust cutover is decided.
 
 - On start it applies pending migrations with dbmate, waiting for a
   database that is still starting, then runs the bundle. Migrations are

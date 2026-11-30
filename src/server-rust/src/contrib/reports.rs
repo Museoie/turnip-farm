@@ -1,4 +1,4 @@
-//! Reports (BACKEND_DESIGN.md §7.3; issue #11), a port of
+//! Reports (BACKEND_DESIGN.md §7.3), a port of
 //! `src/reports.ts`. POST /api/reports — a signed-in user reports a bad
 //! source, clip, or label: `{target_type, target_id, reason}` → 201
 //! `{id}`. Reports are a moderation queue; they change no training data
@@ -16,7 +16,7 @@ use crate::errors::{json_response, Body};
 use crate::server::{read_json_body, AppState, Request, MAX_JSON_BODY_BYTES};
 use hyper::Response;
 
-use super::validate::{is_uuid, is_video_id, js_len};
+use super::validate::{is_uuid, is_video_id, js_len, js_trim};
 use super::{authenticate_client, invalid, pool_client, take_user_rate_limit};
 
 const MAX_REASON_LEN: usize = 1000;
@@ -66,7 +66,7 @@ pub async fn handle_post_report(state: Arc<AppState>, req: Request) -> Response<
         )
         .into_response();
     };
-    if reason.trim().is_empty() || js_len(reason) > MAX_REASON_LEN {
+    if js_trim(reason).is_empty() || js_len(reason) > MAX_REASON_LEN {
         return invalid(
             "reason must be a non-empty string",
             json!({ "maxLength": MAX_REASON_LEN }),
@@ -77,7 +77,7 @@ pub async fn handle_post_report(state: Arc<AppState>, req: Request) -> Response<
     // them. The reason is stored trimmed; the length check above is on
     // the untrimmed string, as in the Bun code.
     let target_id = target_id.to_lowercase();
-    let reason = reason.trim();
+    let reason = js_trim(reason);
 
     let client = match pool_client(&state).await {
         Ok(client) => client,

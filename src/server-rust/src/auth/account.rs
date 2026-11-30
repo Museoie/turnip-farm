@@ -141,21 +141,28 @@ async fn read_refresh_token(state: &AppState, user_id: &str) -> anyhow::Result<O
 /// consents and reports (§3).
 pub async fn delete_account_data(state: &AppState, user_id: &str) -> anyhow::Result<()> {
     let r2 = r2_client(state);
-    let client = state.pool.get().await?;
-    let rows = client
-        .query(
-            "SELECT s.id, s.r2_key
-             FROM source_attribution a
-             JOIN sources s ON s.id = a.source_id
-             WHERE a.user_id = $1",
-            &[&user_id],
-        )
-        .await?;
-    for row in &rows {
-        let source_id: String = row.get(0);
-        let r2_key: String = row.get(1);
-        r2.delete_object(&r2_key).await?;
-        r2.delete_object(&staging_key_for(&source_id)).await?;
+    // The source list is read and the checkout released before any R2
+    // delete runs: the blob deletes are network I/O, and holding a
+    // pooled connection across them while a second checkout follows
+    // would hold two connections at once.
+    let rows: Vec<(String, String)> = {
+        let client = state.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT s.id, s.r2_key
+                 FROM source_attribution a
+                 JOIN sources s ON s.id = a.source_id
+                 WHERE a.user_id = $1",
+                &[&user_id],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect()
+    };
+    for (source_id, r2_key) in &rows {
+        r2.delete_object(r2_key).await?;
+        r2.delete_object(&staging_key_for(source_id)).await?;
     }
     let candidate_key = derive_candidate_key(&state.config.apple.refresh_token_key);
     let account_hash = candidate_account_hash(&candidate_key, user_id);

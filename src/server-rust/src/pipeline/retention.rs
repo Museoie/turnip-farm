@@ -15,10 +15,9 @@
 //!
 //! Bun awaits the first retention run before the server starts listening,
 //! so rows seeded before startup are already purged when the first request
-//! lands. The coordinator calls `run_retention_once` before binding the
-//! listener, then `start_retention_loop` for the repeats (see
-//! INTEGRATION.md §d). The ingest poller belongs to the contrib builder,
-//! not this module.
+//! lands. `server::run()` awaits `run_retention_once` before binding the
+//! listener, then `start_retention_loop` for the repeats. The ingest
+//! poller belongs to the ingest module, not this one.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -180,8 +179,8 @@ impl RetentionHandle {
     }
 }
 
-/// Starts the retention repeats: after the startup run (which the
-/// coordinator awaits separately, before listening), runs the job every
+/// Starts the retention repeats: after the startup run (which
+/// `server::run()` awaits separately, before listening), runs the job every
 /// `RETENTION_INTERVAL_MS`, rescheduling after each run settles — a run
 /// longer than the interval never overlaps the next one.
 pub fn start_retention_loop(

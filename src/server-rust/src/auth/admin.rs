@@ -9,13 +9,13 @@
 //! service in auth, signed in with a second factor. Nothing here touches
 //! users, sources or attribution, and no token is logged.
 //!
-//! The session lookup is a shared seam: the pipeline builder's
+//! The session lookup is a shared seam: the pipeline module's
 //! `/api/admin/*` routes use the same `require_admin_session` this file's
 //! own `GET /api/admin/session` handler uses, so a session means the same
-//! thing on every admin route. See `src/server-rust/INTEGRATION.md` for
-//! the exact signature and the response-header contract (the 401 carries
-//! `Cache-Control: no-store`; success responses of admin GETs carry it
-//! too — the pipeline handlers add it themselves, as `src/admin.ts` does).
+//! thing on every admin route. The response-header contract: the 401
+//! carries `Cache-Control: no-store`; success responses of admin GETs
+//! carry it too — the pipeline handlers add it themselves, as
+//! `src/admin.ts` does.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -124,7 +124,7 @@ fn redirect_response(location: &str, cookies: &[String], status: StatusCode) -> 
 /// Converts a `require_admin_session` failure to its response. The 401
 /// carries `Cache-Control: no-store`, exactly as `authenticateAdmin`'s
 /// `unauthenticated()` does in `src/auth/admin.ts`; the 403, 404 and 503
-/// carry no extra header. The pipeline builder's admin routes must use
+/// carry no extra header. The admin routes must use
 /// this (not a bare `into_response`) for the same reason.
 pub fn admin_auth_error_response(error: ApiError) -> Response<Body> {
     let mut response = error.into_response();
@@ -173,8 +173,8 @@ async fn delete_session(pool: &DbPool, token_hash: &str) -> Result<Option<String
 /// 403 for a write from another origin, 503 when auth has been unreachable
 /// for longer than the re-check window allows.
 ///
-/// This is the one session lookup every admin route uses — the pipeline
-/// builder's `/api/admin/*` routes call it too, so a session means the
+/// This is the one session lookup every admin route uses — the
+/// `/api/admin/*` routes call it too, so a session means the
 /// same thing everywhere. The caller turns an `Err` into a response with
 /// `admin_auth_error_response` (the 401 needs `Cache-Control: no-store`)
 /// and adds `Cache-Control: no-store` to its own success responses.
@@ -226,6 +226,12 @@ pub async fn require_admin_session(
     };
     let due: bool = row.get("due");
     let fresh: bool = row.get("fresh");
+    let refresh_token: Option<String> = row.get("refresh_token");
+    // Release this checkout before the refresh below: refreshing checks
+    // out a second connection (and the failure paths check out a third
+    // inside `delete_session`), and holding this one across them would
+    // hold two pooled connections at once.
+    drop(pool_client);
     if !due {
         return if session.role == ADMIN_ROLE {
             Ok(session)
@@ -236,7 +242,6 @@ pub async fn require_admin_session(
 
     // The access token this session was issued with has expired: refresh it
     // over the back channel, which carries the role auth holds now.
-    let refresh_token: Option<String> = row.get("refresh_token");
     let refresh_token = match refresh_token {
         Some(token) => token,
         None => {

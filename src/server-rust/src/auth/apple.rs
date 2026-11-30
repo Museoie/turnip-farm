@@ -6,12 +6,13 @@
 //! for server-to-server notifications — because Bun creates one
 //! `createRemoteJWKSet` per verifier (`src/index.ts`), so each fetches
 //! once on first use. A single shared cache would fetch only once and the
-//! transcript would differ. Each cache is fetched on first use, and
-//! refetched (rate-limited to one refetch per 30 s, the `jose` cooldown)
-//! when a token names a `kid` the cache doesn't have, so Apple's key
-//! rotation is picked up. A JWKS fetch failure is the farm's fault (500),
-//! never the token's (401): a 401 would send every client back to sign-in
-//! during an outage.
+//! transcript would differ. Each cache is fetched on first use, refetched
+//! (rate-limited to one refetch per 30 s, the `jose` cooldown) when a token
+//! names a `kid` the cache doesn't have, and trusted for at most 10 minutes
+//! — past that age the cached keys are not used, and a refetch replaces
+//! the whole set, so Apple's key rotation (and withdrawal) is picked up.
+//! A JWKS fetch failure is the farm's fault (500), never the token's (401):
+//! a 401 would send every client back to sign-in during an outage.
 
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +36,12 @@ pub const CLOCK_TOLERANCE_SECONDS: u64 = 60;
 /// How long a JWKS refetch is suppressed after the last successful fetch
 /// (`jose`'s `createRemoteJWKSet` cooldown).
 pub const JWKS_REFETCH_COOLDOWN_MS: u64 = 30_000;
+
+/// How long a cached JWKS set is trusted (`jose`'s `createRemoteJWKSet`
+/// reloads after 10 minutes and replaces the whole set): past this age
+/// the keys are not used, so a key Apple withdrew stops being accepted
+/// even when the fetch that would replace it hasn't run yet.
+pub const JWKS_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 /// The client-secret JWT lives at most 5 minutes past its issue time.
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
@@ -220,9 +227,15 @@ async fn decoding_key_for(
     Err(AppleError::InvalidToken)
 }
 
-/// The cached key for `kid`, if the cache holds a usable RSA key for it.
+/// The cached key for `kid`, if the cache holds a usable RSA key for it
+/// and the cached set is still within its 10-minute trust window. A set
+/// past that age answers `None` even for a `kid` it names, so the caller
+/// refetches instead of trusting a key Apple may have withdrawn.
 async fn key_from_cache(cache: &RwLock<JwksCache>, kid: &str) -> Option<DecodingKey> {
     let cache = cache.read().await;
+    if cache.fetched_at_ms == 0 || now_ms().saturating_sub(cache.fetched_at_ms) > JWKS_MAX_AGE_MS {
+        return None;
+    }
     let jwk = cache
         .keys
         .iter()
@@ -232,8 +245,8 @@ async fn key_from_cache(cache: &RwLock<JwksCache>, kid: &str) -> Option<Decoding
     DecodingKey::from_rsa_components(n, e).ok()
 }
 
-/// Fetches Apple's JWKS and merges it into the cache by `kid` (upsert:
-/// keys the fetch doesn't name stay).
+/// Fetches Apple's JWKS and replaces the cached set wholesale: keys the
+/// fetch doesn't name are gone, so a withdrawn key stops being accepted.
 async fn fetch_jwks(state: &AppState, cache: &RwLock<JwksCache>) -> Result<(), AppleError> {
     let response = state
         .http_client
@@ -261,21 +274,7 @@ async fn fetch_jwks(state: &AppState, cache: &RwLock<JwksCache>) -> Result<(), A
         }
     };
     let mut cache = cache.write().await;
-    for key in keys {
-        let kid = key.get("kid").and_then(Value::as_str).map(str::to_string);
-        match kid {
-            Some(kid) => {
-                if let Some(slot) = cache.keys.iter_mut().find(|existing| {
-                    existing.get("kid").and_then(Value::as_str) == Some(kid.as_str())
-                }) {
-                    *slot = key;
-                } else {
-                    cache.keys.push(key);
-                }
-            }
-            None => cache.keys.push(key),
-        }
-    }
+    cache.keys = keys;
     cache.fetched_at_ms = now_ms();
     Ok(())
 }

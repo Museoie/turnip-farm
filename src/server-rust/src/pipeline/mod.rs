@@ -1,14 +1,13 @@
-//! The pipeline / admin slice of the farm's Rust backend (PR 2): the
+//! The pipeline / admin slice of the farm's Rust backend: the
 //! training pipeline's endpoints (`src/pipeline.ts`, `src/models.ts`,
 //! `src/quarantine.ts`), the public read endpoints (`src/taxonomy.ts`,
 //! `src/stats.ts`), the maintainer's admin endpoints (`src/admin.ts` with
 //! its helpers `src/holdout.ts`, `src/moderation.ts`, `src/labels.ts`'s
 //! synonym/merge functions), the background retention job
 //! (`src/contrib/purge.ts` + the retention job in `src/index.ts`), and the
-//! small shared helpers (`src/slots.ts`, `src/heavy-jobs.ts`).
+//! small shared helpers.
 //!
-//! The modules are wired by the coordinator (see `src/server-rust/
-//! INTEGRATION.md`): `pub mod pipeline;` in `lib.rs`, the `routes()`
+//! The modules are wired in `lib.rs` (`pub mod pipeline`), the `routes()`
 //! entries in `server.rs`, the `admin_authenticator` field on `AppState`,
 //! and the retention start + SIGTERM clearing in `server::run()`.
 
@@ -23,7 +22,6 @@ pub mod pack;
 pub mod pipeline;
 pub mod quarantine;
 pub mod retention;
-pub mod slots;
 pub mod stats;
 pub mod taxonomy;
 
@@ -102,6 +100,38 @@ pub fn is_video_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// `String.prototype.length`: UTF-16 code units, not chars or bytes.
+pub fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Whether `c` is whitespace to JavaScript's `String.prototype.trim`:
+/// WhiteSpace plus LineTerminator (TAB, LF, VT, FF, CR, space, NBSP,
+/// ZWNBSP U+FEFF, and the Unicode spaces). Rust's `str::trim` strips a
+/// different set — it keeps U+FEFF and strips U+0085, which JS keeps —
+/// so a string of only U+FEFF is empty to JS and non-empty to Rust.
+pub fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}'
+            | '\u{20}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+/// `String.prototype.trim`: strips JS whitespace from both ends.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_whitespace)
+}
+
 /// A label name's comparison form (`normalizeName` in `src/labels.ts`):
 /// trimmed, runs of ASCII whitespace collapsed to one space, lowercased.
 /// ASCII whitespace is space plus `\t \n \v \f \r` only — a no-break space
@@ -156,10 +186,9 @@ mod test_support {
     use tokio::sync::RwLock;
 
     /// An `AppState` for unit tests: a pool that is never used (building it
-    /// opens no connections) and the given pipeline key. The coordinator
-    /// updates this one builder when `AppState` gains a field
-    /// (`admin_authenticator`, see INTEGRATION.md §e) instead of every
-    /// test that builds a state.
+    /// opens no connections) and the given pipeline key. Update this one
+    /// builder when `AppState` gains a field instead of every test that
+    /// builds a state.
     pub fn test_state(pipeline_key: &str) -> AppState {
         AppState {
             config: std::sync::Arc::new(crate::config::Config {

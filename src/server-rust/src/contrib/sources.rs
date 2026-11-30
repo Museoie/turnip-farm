@@ -5,6 +5,7 @@
 //! same transaction (§4). Logs never carry user/session IDs next to source
 //! IDs, nor source keys (§8).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -233,11 +234,15 @@ pub async fn handle_get_source(state: Arc<AppState>, req: Request) -> Response<B
         Err(_) => return ApiError::internal().into_response(),
     };
     let mut clips: Vec<ClipRow> = Vec::new();
+    // Clip id → position in `clips`, so the per-row lookup is
+    // constant-time instead of scanning the clips once per joined row.
+    let mut clip_index: HashMap<String, usize> = HashMap::new();
     for r in &rows {
         let id: String = r.get("id");
-        let idx = match clips.iter().position(|c| c.id == id) {
-            Some(idx) => idx,
+        let idx = match clip_index.get(&id) {
+            Some(&idx) => idx,
             None => {
+                clip_index.insert(id.clone(), clips.len());
                 clips.push(ClipRow {
                     id,
                     start_frame: r.get("start_frame"),
@@ -379,11 +384,14 @@ pub async fn handle_delete_source(state: Arc<AppState>, req: Request) -> Respons
         Ok(None) => return not_found().into_response(),
         Err(_) => return ApiError::internal().into_response(),
     };
+    let r2_key: String = source.get("r2_key");
+    // Release the first checkout before the R2 deletes and the second
+    // checkout below: holding it would hold two pooled connections at
+    // once while the R2 deletes run, and enough concurrent deletes could
+    // exhaust the pool.
+    drop(client);
     let r2 = r2_client(&state);
-    if r2
-        .delete_object(&source.get::<_, String>("r2_key"))
-        .await
-        .is_err()
+    if r2.delete_object(&r2_key).await.is_err()
         || r2
             .delete_object(&staging_key_for(&source_id))
             .await

@@ -5,12 +5,17 @@
 //! The Bun original streams (`canonicalizeStaged` over a `ReadableStream`)
 //! because a staged upload is never held whole; these Rust functions take
 //! whole byte slices instead — the caller (`R2BlobStore::get` + the worker)
-//! already caps the staged download at 64 MiB, so the batch form has the
-//! same memory bound. `canonicalize_staged` is the batch equivalent of
-//! `canonicalizeStaged`.
+//! already caps the staged download at 64 MiB. The batch form still holds
+//! the gunzipped plain bytes, the decoded and resampled frames, and the
+//! encoded canonical bytes in memory, so `canonicalize_staged` bounds the
+//! resampled frame count from the declared header before allocating those
+//! vectors: a highly-compressible staged blob that would resample past the
+//! cap is rejected instead of expanding in memory. `canonicalize_staged`
+//! is the batch equivalent of `canonicalizeStaged`.
 
 pub use crate::ingest::tkp1_codec::*;
 
+use crate::r2::MAX_CANONICAL_BLOB_BYTES;
 use flate2::read::MultiGzDecoder;
 use flate2::{Compress, Compression, FlushCompress};
 use std::io::Read;
@@ -19,6 +24,22 @@ use std::io::Read;
 // its bytes depend on the blob alone: every read of an upload yields the same
 // bytes, whatever the staged stream's chunking or timing.
 pub const GZIP_BLOCK_BYTES: usize = 64 * 1024;
+
+/// The most canonical frames a blob can hold: the canonical plain bytes
+/// (24-byte header + 204 bytes per frame) for this many frames fit in
+/// `MAX_CANONICAL_BLOB_BYTES`. Resampling a 1 Hz source to 10 Hz yields
+/// ~10x its frame count, so this — not the staged size — is what bounds
+/// the resampled allocation: a staged blob gunzipping to just under the
+/// cap at 1 Hz would otherwise need several times the cap in frames.
+pub const MAX_CANONICAL_FRAMES: usize =
+    (MAX_CANONICAL_BLOB_BYTES as usize - TKP1_HEADER_BYTES) / TKP1_FRAME_BYTES;
+
+/// How many canonical frames `frame_count` source frames at `rate_hz`
+/// resample to, without allocating any frame. Rejects rates outside
+/// 1..=30 Hz, like `CanonicalResampler::new`.
+pub fn resampled_frame_count(rate_hz: f32, frame_count: usize) -> Result<usize, Tkp1Error> {
+    Ok(CanonicalResampler::new(rate_hz, frame_count)?.out_count)
+}
 
 // RFC 1952 member header: deflate, no flags, mtime 0, OS unknown.
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
@@ -154,6 +175,16 @@ impl CanonicalResampler {
 pub fn resample_to_canonical_10hz(decoded: &DecodedTkp1) -> Result<DecodedTkp1, Tkp1Error> {
     let mut resampler =
         CanonicalResampler::new(decoded.source_sample_rate_hz, decoded.frame_count)?;
+    // Bound the output before allocating it: the resampled frames, the
+    // encoded blob and the canonical gzip are each bounded by the frame
+    // count, so this caps the whole resample at roughly the canonical cap
+    // instead of ~10x it at 1 Hz.
+    if resampler.out_count > MAX_CANONICAL_FRAMES {
+        return Err(Tkp1Error::new(format!(
+            "resampled frame count {} exceeds {MAX_CANONICAL_FRAMES}",
+            resampler.out_count
+        )));
+    }
     let mut frames = Vec::with_capacity(resampler.out_count);
     for frame in &decoded.frames {
         frames.extend(resampler.push(frame));
@@ -270,6 +301,25 @@ pub fn gunzip_capped(gzipped: &[u8], max_bytes: u64) -> Result<Vec<u8>, Tkp1Erro
 /// (mtime = 0). Batch equivalent of `canonicalizeStaged` in `tkp1.ts`.
 pub fn canonicalize_staged(staged_gzipped: &[u8], max_bytes: u64) -> Result<Vec<u8>, Tkp1Error> {
     let plain = gunzip_capped(staged_gzipped, max_bytes)?;
+    // Bound the decoded and resampled frame counts from the declared
+    // header BEFORE `decode_tkp1` allocates the frame vectors: the
+    // gunzip cap bounds the staged plain bytes, but at 1 Hz the resampled
+    // output is ~10x the input, so only the resampled count bounds the
+    // allocations below. A blob whose canonical plain bytes would exceed
+    // `max_bytes` is rejected here, while the encoded bytes are still
+    // unallocated. Short inputs fall through to `decode_tkp1`, which
+    // reports them the same way it always did.
+    if plain.len() >= TKP1_HEADER_BYTES {
+        let (frame_count, rate_hz) = decode_tkp1_header(&plain)?;
+        let out_count = resampled_frame_count(rate_hz, frame_count)?;
+        let canonical_plain_bytes =
+            TKP1_HEADER_BYTES as u64 + TKP1_FRAME_BYTES as u64 * out_count as u64;
+        if canonical_plain_bytes > max_bytes {
+            return Err(Tkp1Error::new(format!(
+                "resampled blob size {canonical_plain_bytes} exceeds {max_bytes} bytes"
+            )));
+        }
+    }
     let decoded = decode_tkp1(&plain)?;
     canonicalize_decoded(&decoded)
 }
@@ -581,6 +631,58 @@ mod tests {
         let blob = section_11_1();
         let out = canonicalize_staged(&gzip_plain(&blob), blob.len() as u64).unwrap();
         assert_eq!(gunzip(&out), blob);
+    }
+
+    #[test]
+    fn canonicalize_staged_rejects_a_1hz_blob_that_would_resample_past_the_cap() {
+        // 20 frames at 1 Hz: 4,104 plain bytes, but 191 canonical frames
+        // (38,988 plain bytes). With a 5,000-byte cap the gunzip passes
+        // and the decode would fit, so only the pre-allocation resampled
+        // bound can reject it — and it must do so without allocating the
+        // 191 resampled frames.
+        let blob = make_blob(20, 1.0, |i, k| {
+            if k == 0 {
+                (i as f32, 0.5, 0.9)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        });
+        let err = canonicalize_staged(&gzip_plain(&blob), 5_000).unwrap_err();
+        assert!(err.to_string().contains("exceeds 5000 bytes"), "{err}");
+    }
+
+    #[test]
+    fn canonicalize_staged_accepts_a_1hz_blob_at_the_resampled_bound() {
+        // 2 frames at 1 Hz resample to 11 canonical frames: 2,268 plain
+        // bytes. Exactly at the cap it passes; one byte under, it fails.
+        let blob = make_blob(2, 1.0, |i, k| {
+            if k == 0 {
+                (i as f32, 0.5, 0.9)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        });
+        let out = canonicalize_staged(&gzip_plain(&blob), 2_268).unwrap();
+        assert_eq!(gunzip(&out).len(), 2_268);
+        let err = canonicalize_staged(&gzip_plain(&blob), 2_267).unwrap_err();
+        assert!(err.to_string().contains("exceeds 2267 bytes"), "{err}");
+    }
+
+    #[test]
+    fn resample_rejects_a_frame_count_past_the_canonical_cap() {
+        // The check runs before any frame is touched: the decoded blob
+        // carries no frames at all here, only a frame count past the cap
+        // at 1 Hz.
+        let decoded = DecodedTkp1 {
+            frame_count: MAX_CANONICAL_FRAMES + 1,
+            source_sample_rate_hz: 1.0,
+            frames: Vec::new(),
+        };
+        let err = resample_to_canonical_10hz(&decoded).unwrap_err();
+        assert!(
+            err.to_string().contains("resampled frame count"),
+            "{err}"
+        );
     }
 
     #[test]

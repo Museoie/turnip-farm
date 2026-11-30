@@ -1,5 +1,5 @@
 //! Anti-poisoning quarantine (`src/quarantine.ts`, BACKEND_DESIGN.md §3, §6;
-//! TRAINING_DESIGN.md §7; issue #19).
+//! TRAINING_DESIGN.md §7).
 //!
 //! `POST /api/quarantine` — the pipeline reports the sources a regressing
 //! nightly run ingested: {source_ids, reason, metrics}. Ids that already
@@ -8,7 +8,7 @@
 //! safe. The id list comes from a since=<watermark> export pull the
 //! pipeline takes after the dataset pull — the farm doesn't know the
 //! pipeline's watermark, so a farm-side time window would disagree with
-//! the Discord alert (maintainer decision 2026-10-14 on #19).
+//! the Discord alert (maintainer decision 2026-10-14).
 //!
 //! `POST /api/quarantine/:source_id/release` — the maintainer's review queue
 //! marks a row released: the source rejoins the export on the next pull.
@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use crate::errors::{ApiError, Body, ErrorCode};
 use crate::pipeline::{
-    authenticate_pipeline, checkout, db_error, is_video_id, r2_client, run_handler,
+    authenticate_pipeline, checkout, db_error, is_video_id, js_len, js_trim, r2_client,
+    run_handler,
 };
 use crate::r2::staging_key_for;
 use crate::server::{AppState, Request, body_cap_for, read_json_body};
@@ -80,9 +81,9 @@ fn read_quarantine_input(body: &serde_json::Value) -> Result<QuarantineInput, Ap
     };
     let reason = match object.get("reason") {
         Some(serde_json::Value::String(reason))
-            if !reason.trim().is_empty() && reason.len() <= MAX_REASON_LEN =>
+            if !js_trim(reason).is_empty() && js_len(reason) <= MAX_REASON_LEN =>
         {
-            reason.trim().to_string()
+            js_trim(reason).to_string()
         }
         _ => {
             return Err(invalid(
@@ -168,10 +169,12 @@ async fn post_quarantine(state: Arc<AppState>, request: Request) -> Result<Respo
 }
 
 /// `POST /api/quarantine/:id/release` — mark the open row released.
-pub async fn handle_release_quarantine(
-    state: Arc<AppState>,
-    request: Request,
-) -> Response<Body> {
+pub async fn handle_release_quarantine(state: Arc<AppState>, request: Request) -> Response<Body> {
+    // The id shape is checked before the pipeline key: a bad id is not a
+    // route the pipeline knows, so it answers 404 even without a key.
+    if !request.params.get("id").is_some_and(|id| is_video_id(id)) {
+        return not_found().into_response();
+    }
     if let Some(response) = authenticate_pipeline(&state, &request) {
         return response;
     }
@@ -209,6 +212,11 @@ async fn release_quarantine(
 /// `POST /api/quarantine/:id/purge` — mark the row purged and hard-delete
 /// the source (cascades to clips/labels; both R2 blobs deleted too).
 pub async fn handle_purge_quarantine(state: Arc<AppState>, request: Request) -> Response<Body> {
+    // The id shape is checked before the pipeline key: a bad id is not a
+    // route the pipeline knows, so it answers 404 even without a key.
+    if !request.params.get("id").is_some_and(|id| is_video_id(id)) {
+        return not_found().into_response();
+    }
     if let Some(response) = authenticate_pipeline(&state, &request) {
         return response;
     }
@@ -343,5 +351,22 @@ mod tests {
         assert_eq!(input.source_ids, vec![good_id()]);
         assert_eq!(input.reason, "regression");
         assert_eq!(input.metrics, serde_json::Value::Null);
+        // The length cap counts UTF-16 code units, not bytes: 600 é's
+        // are 1200 bytes but 600 chars, so they fit in the 1000 cap.
+        let input = read_quarantine_input(
+            &serde_json::json!({ "source_ids": [id], "reason": "é".repeat(600) }),
+        )
+        .unwrap();
+        assert_eq!(input.reason.chars().count(), 600);
+        // A reason of only U+FEFF is blank to JS trim, so it is rejected.
+        assert_eq!(
+            expect_err(
+                serde_json::json!({ "source_ids": [id], "reason": "\u{feff}" })
+            ),
+            (
+                "reason must be a non-empty string".to_string(),
+                serde_json::json!({ "maxLength": 1000 })
+            )
+        );
     }
 }

@@ -9,7 +9,7 @@
 //! BLOB_MISSING, digest mismatch against the stored bytes → 422
 //! BLOB_DIGEST_MISMATCH, blob over the cap → 422 BLOB_TOO_LARGE.
 //!
-//! **Issue #97 fix (Rust only):** the Bun `replaceLabelSet` does DELETE +
+//! **Clip-row lock (Rust only):** the Bun `replaceLabelSet` does DELETE +
 //! INSERT with no clip-row lock, so concurrent identical label replaces
 //! on one clip collide on `labels_clip_trick_uniq` and the losers answer
 //! 500. The Rust implementation locks the clip row (`SELECT ... FOR
@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
@@ -128,7 +129,7 @@ fn read_clip_input(raw: &Value, index: usize) -> Result<ClipInput, ApiError> {
 /// takes it via `INSERT ... ON CONFLICT DO UPDATE`; the single-clip
 /// endpoint takes it with `SELECT ... FOR UPDATE`), so two concurrent
 /// replaces on one clip serialize instead of colliding on
-/// `labels_clip_trick_uniq` (#97).
+/// `labels_clip_trick_uniq`.
 async fn replace_label_set(
     tx: &Transaction<'_>,
     clip_id: &str,
@@ -291,6 +292,10 @@ pub async fn handle_post_clips(state: Arc<AppState>, req: Request) -> Response<B
             .into_response();
         }
     }
+    // Release the step-1 checkout before the blob verification below:
+    // the R2 fetch is network I/O that must not hold a DB connection,
+    // and the transaction step re-checks out its own connection.
+    drop(client);
 
     // 3. Blob verification, once per distinct source (§1.2.10), still
     //    outside the transaction. The read is bounded at
@@ -333,22 +338,28 @@ pub async fn handle_post_clips(state: Arc<AppState>, req: Request) -> Response<B
                 )
                 .into_response();
             };
-            let bytes = match stream.collect_bytes().await {
-                Ok(bytes) => bytes,
-                Err(R2Error::BlobTooLarge(_)) => {
-                    return ApiError::with_details(
-                        ErrorCode::BlobTooLarge,
-                        format!(
-                            "source {source_id}: blob exceeds {MAX_CANONICAL_BLOB_BYTES} bytes"
-                        ),
-                        json!({}),
-                    )
-                    .into_response();
-                }
-                Err(_) => return ApiError::internal().into_response(),
-            };
+            // Hash chunk-by-chunk as the stream arrives, never holding
+            // the blob whole: the cap is 64 MiB, and two concurrent
+            // verifications would otherwise hold ~128 MiB.
             let mut hasher = Sha256::new();
-            hasher.update(&bytes);
+            let mut stream = stream;
+            loop {
+                match stream.next().await {
+                    None => break,
+                    Some(Ok(chunk)) => hasher.update(&chunk),
+                    Some(Err(R2Error::BlobTooLarge(_))) => {
+                        return ApiError::with_details(
+                            ErrorCode::BlobTooLarge,
+                            format!(
+                                "source {source_id}: blob exceeds {MAX_CANONICAL_BLOB_BYTES} bytes"
+                            ),
+                            json!({}),
+                        )
+                        .into_response();
+                    }
+                    Some(Err(_)) => return ApiError::internal().into_response(),
+                }
+            }
             hex::encode(hasher.finalize())
         };
         if digest != *sha256 {
@@ -536,7 +547,7 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, req: Request) -> Resp
         Ok(tx) => tx,
         Err(_) => return ApiError::internal().into_response(),
     };
-    // #97: lock the clip row before the DELETE + INSERT below, so
+    // Lock the clip row before the DELETE + INSERT below, so
     // concurrent replaces on one clip serialize instead of colliding on
     // labels_clip_trick_uniq.
     let clip_uuid = uuid::Uuid::parse_str(&clip_id).expect("clip_id passed is_uuid above");
@@ -594,7 +605,7 @@ mod tests {
     use super::*;
     use crate::contrib::validate::Label;
 
-    /// The #97 behaviour, at the SQL level: five concurrent replaces of
+    /// The concurrent-replace behaviour, at the SQL level: five concurrent replaces of
     /// the SAME label set on one clip must all succeed and leave exactly
     /// that set — no 500s from `labels_clip_trick_uniq`, no dupes, no
     /// dropped label. Needs the local Postgres the conformance suite
@@ -682,7 +693,7 @@ mod tests {
                     let _ = connection.await;
                 });
                 let tx = conn.transaction().await.unwrap();
-                // The #97 lock: FOR UPDATE on the clip row, as the handler does.
+                // The clip-row lock: FOR UPDATE on the clip row, as the handler does.
                 let locked = tx
                     .query_opt(
                         "SELECT id FROM clips WHERE id = $1::uuid FOR UPDATE",

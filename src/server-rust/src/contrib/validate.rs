@@ -4,6 +4,7 @@
 //! key-shaped-but-wrong ownership proofs, per the §7.2 ownership-privacy
 //! rule).
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -79,6 +80,33 @@ pub fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// Whether `c` is whitespace to JavaScript's `String.prototype.trim`:
+/// WhiteSpace plus LineTerminator (TAB, LF, VT, FF, CR, space, NBSP,
+/// ZWNBSP U+FEFF, and the Unicode spaces). Rust's `str::trim` strips a
+/// different set — it keeps U+FEFF and strips U+0085, which JS keeps —
+/// so a string of only U+FEFF is empty to JS and non-empty to Rust.
+pub fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}'
+            | '\u{20}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+/// `String.prototype.trim`: strips JS whitespace from both ends.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_whitespace)
+}
+
 /// ASCII whitespace only (space plus \t \n \v \f \r), as in
 /// `src/contrib/validate.ts`: any other character, a no-break space
 /// included, is part of the name.
@@ -140,8 +168,11 @@ pub fn read_labels(raw: &Value) -> Result<Vec<Label>, (String, String)> {
         ));
     };
     // Groups in first-seen order; a later duplicate replaces the stored
-    // label in place, keeping the group's first-seen position.
+    // label in place, keeping the group's first-seen position. The index
+    // map keeps the per-label lookup constant-time instead of scanning
+    // the groups once per label.
     let mut groups: Vec<(String, Label)> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
     for (i, entry) in items.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
             return Err((
@@ -176,9 +207,13 @@ pub fn read_labels(raw: &Value) -> Result<Vec<Label>, (String, String)> {
             name: name.to_string(),
             origin: origin.to_string(),
         };
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            None => groups.push((key, candidate)),
-            Some((_, cur)) => {
+        match group_index.get(&key) {
+            None => {
+                group_index.insert(key.clone(), groups.len());
+                groups.push((key, candidate));
+            }
+            Some(&idx) => {
+                let cur = &mut groups[idx].1;
                 if candidate.name < cur.name
                     || (candidate.name == cur.name && candidate.origin < cur.origin)
                 {
@@ -205,7 +240,7 @@ pub fn read_provenance(c: &serde_json::Map<String, Value>) -> Result<Provenance,
     let version = c.get("proposal_model_version");
     let proposal_model_version = match version {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::String(s)) if !js_trim(s).is_empty() => Some(s.clone()),
         Some(_) => {
             return Err((
                 "proposal_model_version".to_string(),
@@ -225,7 +260,7 @@ pub fn read_provenance(c: &serde_json::Map<String, Value>) -> Result<Provenance,
                         "must be an array of strings".to_string(),
                     ));
                 };
-                let trimmed = s.trim();
+                let trimmed = js_trim(s);
                 if !trimmed.is_empty() {
                     out.push(trimmed.to_string());
                 }
@@ -292,7 +327,7 @@ pub fn provenance_problem(p: &Provenance, labels: &[Label]) -> Option<(String, S
     None
 }
 
-/// A label name's comparison form, shared with the app (turnip-ios #314):
+/// A label name's comparison form, shared with the app:
 /// trimmed, runs of whitespace collapsed to one space, lowercased, where
 /// whitespace is ASCII only. Two names are the same vocabulary entry when
 /// their normalized forms are equal.
@@ -356,6 +391,49 @@ mod tests {
         assert_eq!(as_js_integer(&json!(1.5)), None);
         assert_eq!(as_js_integer(&json!("3")), None);
         assert_eq!(as_js_integer(&json!(null)), None);
+    }
+
+    #[test]
+    fn js_trim_strips_the_js_set_and_keeps_nel() {
+        // U+FEFF is whitespace to JS trim but not to Rust's str::trim.
+        assert_eq!(js_trim("\u{feff}"), "");
+        assert_eq!(js_trim("\u{feff}trick-v1\u{feff}"), "trick-v1");
+        // U+0085 is whitespace to Rust's str::trim but not to JS trim.
+        assert_eq!(js_trim("\u{85}cork\u{85}"), "\u{85}cork\u{85}");
+        assert_eq!(js_trim("  cork  "), "cork");
+        assert_eq!(js_trim("\u{a0}cork\u{a0}"), "cork");
+    }
+
+    #[test]
+    fn js_len_counts_utf16_code_units() {
+        assert_eq!(js_len("é"), 1);
+        assert_eq!(js_len("😀"), 2);
+        assert_eq!(js_len("abc"), 3);
+        // 600 é's are 600 JS chars but 1200 bytes.
+        assert_eq!(js_len(&"é".repeat(600)), 600);
+    }
+
+    #[test]
+    fn read_provenance_rejects_a_feff_only_version() {
+        let bad = json!({ "proposal_model_version": "\u{feff}" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            read_provenance(&bad),
+            Err((
+                "proposal_model_version".to_string(),
+                "must be a non-empty string or null".to_string()
+            ))
+        );
+        let ok = json!({ "suggested_names": ["\u{feff}cork\u{feff}", "\u{feff}"] })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            read_provenance(&ok).unwrap().suggested_names,
+            vec!["cork".to_string()]
+        );
     }
 
     #[test]

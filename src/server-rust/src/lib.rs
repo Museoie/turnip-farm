@@ -13,8 +13,10 @@
 //!   `src/reports.ts` (sources, clips, labels, consent, region, reports)
 //! - `pipeline` is `src/pipeline.ts` + `src/models.ts` + `src/quarantine.ts` +
 //!   `src/taxonomy.ts` + `src/stats.ts` + `src/admin.ts` + `src/holdout.ts` +
-//!   `src/moderation.ts` + `src/slots.ts` + `src/pack.ts` (pipeline-key auth,
-//!   models, quarantine, taxonomy, stats, admin, retention)
+//!   `src/moderation.ts` + `src/pack.ts` (pipeline-key auth,
+//!   models, quarantine, taxonomy, stats, admin, retention).
+//!   (`src/slots.ts`'s bounded concurrency lives in `contrib` as a
+//!   semaphore, not here.)
 //! - `ratelimit` is `src/ratelimit.ts`
 //! - `r2` is `src/r2/` (presigned URLs, SigV4, blob fetch/delete)
 //! - `ingest` is `src/ingest/` (R2 blob store, TKP1 codec, canonical gzip,
@@ -23,7 +25,7 @@
 //! - `static_files` is the client serving in `src/app.ts`
 //!
 //! See `src/server-rust/README.md` for the `AppState` / `Handler` interface
-//! the route builders use.
+//! the routes use.
 
 pub mod auth;
 pub mod config;

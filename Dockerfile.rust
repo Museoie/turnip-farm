@@ -1,6 +1,9 @@
-# The image CD builds and deploys: the Rust server (src/server-rust) and the
-# client, served from the same build/ layout as the Bun image. `Dockerfile`
-# builds the Bun server's image instead, which is the way back to it.
+# Builds the Rust server's image: the Rust server (src/server-rust) and
+# the client, served from the same build/ layout as the Bun image.
+# `Dockerfile` builds the Bun server's image instead. CI builds this
+# file (see the `image` job in .github/workflows/ci.yml) but does not
+# push it; CD builds and deploys only `Dockerfile`, so this image is
+# not what production runs today.
 FROM oven/bun:1.4.4 AS client-builder
 
 WORKDIR /app
@@ -23,6 +26,16 @@ RUN cp node_modules/@dbmate/linux-*/bin/dbmate /usr/local/bin/dbmate
 FROM rust:1.97.0-slim-trixie AS server-builder
 
 WORKDIR /app
+
+# cmake + a C compiler: the native dependencies build C code. `flate2`
+# with the `zlib-ng` backend pulls in `libz-ng-sys`, whose build script
+# drives cmake (`cmake::Config::new("src/zlib-ng")`); the other native
+# crates (aws-lc-sys, ring, libmimalloc-sys) likewise build C via cmake
+# or cc. The base image ships gcc/libc6-dev, but the stage installs them
+# explicitly so the build does not depend on the base image's contents.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends cmake gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
 
 # rust-toolchain.toml names the image's Rust version, and adds Clippy to it.
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./

@@ -1,4 +1,4 @@
-//! Model registry (`src/models.ts`, BACKEND_DESIGN.md §7.3; issue #10).
+//! Model registry (`src/models.ts`, BACKEND_DESIGN.md §7.3).
 //!
 //! `POST /api/models` — the training pipeline publishes a new champion
 //! (service-key auth, never a user session, §1.2.7). The model insert and
@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crate::errors::{ApiError, Body, ErrorCode};
 use crate::pipeline::{
-    authenticate_pipeline, build_vocabulary, checkout, db_error, is_video_id,
+    authenticate_pipeline, build_vocabulary, checkout, db_error, is_video_id, js_len, js_trim,
     json_response_headers, r2_client, run_handler, TaxonomyRow,
 };
 use crate::server::{AppState, Request, body_cap_for, read_json_body};
@@ -89,7 +89,7 @@ pub fn validate_publish_input(body: &serde_json::Value) -> Result<PublishInput, 
 
     let version = match get("version") {
         Some(serde_json::Value::String(version))
-            if !version.trim().is_empty() && version.len() <= MAX_VERSION_LEN =>
+            if !js_trim(version).is_empty() && js_len(version) <= MAX_VERSION_LEN =>
         {
             version.clone()
         }
@@ -100,7 +100,7 @@ pub fn validate_publish_input(body: &serde_json::Value) -> Result<PublishInput, 
         _ => return Err("taxonomy_version must be a positive integer".to_string()),
     };
     let r2_key = match get("r2_key") {
-        Some(serde_json::Value::String(key)) if !key.is_empty() && key.len() <= MAX_KEY_LEN => {
+        Some(serde_json::Value::String(key)) if !key.is_empty() && js_len(key) <= MAX_KEY_LEN => {
             key.clone()
         }
         _ => return Err("r2_key must be a non-empty string".to_string()),
@@ -123,7 +123,7 @@ pub fn validate_publish_input(body: &serde_json::Value) -> Result<PublishInput, 
     let optional_string = |name: &str, max_len: usize| -> Result<Option<String>, String> {
         match get(name) {
             None => Ok(None),
-            Some(serde_json::Value::String(value)) if value.len() <= max_len => {
+            Some(serde_json::Value::String(value)) if js_len(value) <= max_len => {
                 Ok(Some(value.clone()))
             }
             Some(_) => Err(format!("{name} must be a string when present")),
@@ -331,7 +331,7 @@ async fn post_training_sources(
     let object = body.as_object().ok_or_else(|| invalid("body must be a JSON object"))?;
     let version = match object.get("version") {
         Some(serde_json::Value::String(version))
-            if !version.trim().is_empty() && version.len() <= MAX_VERSION_LEN =>
+            if !js_trim(version).is_empty() && js_len(version) <= MAX_VERSION_LEN =>
         {
             version.clone()
         }

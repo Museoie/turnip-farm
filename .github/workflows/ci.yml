@@ -69,10 +69,11 @@ jobs:
         run: bun run build
 
   # The HTTP conformance suite (conformance/README.md): the same tests
-  # against the Bun backend and, once PR 2 lands it, the Rust backend.
-  # The Rust leg is gated until the Rust binary exists (see run.ts): with
-  # no Cargo.toml the suite runs Bun-only, and the cargo steps below are
-  # skipped, so this job is green on the suite-only PR.
+  # against the Bun backend and the Rust backend.
+  # The Rust leg is gated on the Rust server being present (see run.ts):
+  # with no Cargo.toml the suite runs Bun-only, and the cargo steps below
+  # are skipped, so this job stays green on a branch without the Rust
+  # server.
   conformance:
     runs-on: ubuntu-latest
     # Dates are read and written in the server's local time: run in a zone
@@ -125,8 +126,8 @@ jobs:
         if: matrix.tz == 'UTC'
         run: bun run typecheck:conformance
 
-      # Gated until the Rust PR lands Cargo.toml; without it there is
-      # nothing to lint or test, and the job must stay green.
+      # Gated on the Rust server being present: without Cargo.toml there
+      # is nothing to lint or test, and the job must stay green.
       - name: Setup Rust
         if: hashFiles('Cargo.toml') != ''
         run: rustup toolchain install
@@ -145,11 +146,17 @@ jobs:
       - name: Conformance suite
         run: bun conformance/run.ts --tz "$TZ"
 
-  # Builds the production image without pushing it, so a broken Dockerfile
-  # fails the PR instead of CD after merge. CD runs only once CI passes.
+  # Builds the production images without pushing them, so a broken
+  # Dockerfile fails the PR instead of CD after merge. CD runs only once
+  # CI passes. Only `Dockerfile` is what CD publishes and deploys; the
+  # Rust image (`Dockerfile.rust`) is built here so it cannot rot, and
+  # is never pushed.
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The Rust image runs clippy + the release test suite + a release
+    # build from a cold cache; that does not fit in the Bun image's
+    # 10 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -157,3 +164,6 @@ jobs:
 
       - name: Build image
         run: docker build --tag turnip-farm:ci .
+
+      - name: Build Rust image
+        run: docker build --file Dockerfile.rust --tag turnip-farm-rust:ci .

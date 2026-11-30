@@ -11,13 +11,13 @@
 //!
 //! ## The admin-session seam
 //!
-//! The session lookup + recheck/refresh logic lives in the auth builder's
-//! admin module (`src/auth/admin.ts`); this module calls into it through
-//! `AppState.admin_authenticator` (see INTEGRATION.md §e), an
-//! `AdminAuthenticator` the auth builder implements with Bun
-//! `authenticateAdmin` semantics. Until that implementation lands,
-//! `DbAdminAuthenticator` — the database-only half of `authenticateAdmin` —
-//! answers instead: it is exact for every session whose recheck is not due
+//! The session lookup + recheck/refresh logic lives in `auth::admin`
+//! (a port of `src/auth/admin.ts`); this module calls into it through
+//! `AppState.admin_authenticator`, an `AdminAuthenticator` implemented
+//! by `AuthAdminAuthenticator` in `auth::admin` with Bun
+//! `authenticateAdmin` semantics. `DbAdminAuthenticator` — the
+//! database-only half of `authenticateAdmin` — is the fallback it
+//! ships: it is exact for every session whose recheck is not due
 //! (the fast path), and on a due recheck behaves as if the auth service
 //! were unreachable (a fresh last check passes the session through, a stale
 //! one is 503 `AUTH_UNAVAILABLE`), which is Bun's `Unavailable` branch.
