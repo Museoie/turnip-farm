@@ -216,6 +216,38 @@ describe("sources", () => {
     expect(row?.frame_count).toBe(100);
   });
 
+  test("two clients claiming the same source at once: exactly one wins, the other is 409", async () => {
+    const first = await setup();
+    const second = await setup();
+    const sourceId = await videoId(`sources-claim-parallel-${first.userId}`);
+    const body = (key: string, frameCount: number) => ({
+      video_id: sourceId,
+      source_key: key,
+      frame_count: frameCount,
+      sample_rate: 10,
+      keypoint_format: "tkp1",
+      storefront_country: "USA",
+    });
+    // Which request the server answers first is racy, so the transcript
+    // comparison skips both exchanges (noCompare): the assertions below
+    // are on the outcome set, not on which client won.
+    const [a, b] = await Promise.all([
+      first.client.post("/sources", body(sourceKey(), 100), { noCompare: true }),
+      second.client.post("/sources", body(sourceKey(), 200), { noCompare: true }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([201, 409]);
+    const loser = a.status === 409 ? a : b;
+    expect(loser.json).toEqual({
+      error: { code: "SOURCE_ALREADY_CLAIMED", message: "This source is already claimed under another key", details: {} },
+    });
+    const winnerFrameCount = a.status === 201 ? 100 : 200;
+    const winnerUserId = a.status === 201 ? first.userId : second.userId;
+    const row = await stack.db.one<{ frame_count: number }>(`SELECT frame_count FROM sources WHERE id = $1`, [sourceId]);
+    expect(row?.frame_count).toBe(winnerFrameCount);
+    const attribution = await stack.db.one<{ user_id: string }>(`SELECT user_id FROM source_attribution WHERE source_id = $1`, [sourceId]);
+    expect(attribution?.user_id).toBe(winnerUserId);
+  });
+
   describe("GET /api/sources/:id", () => {
     test("401, and 404 for a missing key, a wrong key, a malformed id, and an unknown id", async () => {
       const { client, userId } = await setup();

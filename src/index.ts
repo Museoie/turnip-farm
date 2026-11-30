@@ -64,10 +64,10 @@ const refreshTokenKey = await importRefreshTokenKey(config.apple.refreshTokenKey
 const revokeRefreshToken = createAppleRevoker({ credentials: appleCredentials });
 const candidateKey = await deriveCandidateKey(config.apple.refreshTokenKey);
 
-// Retention jobs (§1.2.17, §4), at startup and hourly: the report purge
-// (and the 30-day attribution purge for accounts that only agreed to the
-// 30-day disclosure), then the 24-month idle-account deletion. Failures are
-// logged, never fatal; the next run retries.
+// Retention jobs (§1.2.17, §4), at startup and every RETENTION_INTERVAL_MS
+// (default hourly): the report purge (and the 30-day attribution purge for
+// accounts that only agreed to the 30-day disclosure), then the 24-month
+// idle-account deletion. Failures are logged, never fatal; the next run retries.
 const retention = async () => {
   await purgeExpiredAttribution(sql).catch((err) => console.error("retention purge failed:", err));
   await purgeExpiredAdminSessions(sql).catch((err) => console.error("admin session purge failed:", err));
@@ -78,9 +78,28 @@ const retention = async () => {
     })
     .catch((err) => console.error("idle-account deletion failed:", err));
 };
+// Timers cap at 2^31−1 ms (~24.8 days); anything larger is treated as 1 ms,
+// so a monthly RETENTION_INTERVAL_MS would fire retention every
+// millisecond. Declared here, before the parse call below, so the
+// module-level call does not hit the temporal dead zone.
+const MAX_TIMER_MS = 2_147_483_647;
+const retentionIntervalMs = parseRetentionIntervalMs(process.env.RETENTION_INTERVAL_MS);
 await retention();
-const retentionTimer = setInterval(retention, 60 * 60 * 1000);
-retentionTimer.unref?.();
+// Reschedule with setTimeout after each run settles instead of setInterval:
+// a run longer than the interval must not overlap the next one — the next
+// tick would re-select the same idle accounts and revoke them twice.
+let retentionTimer: ReturnType<typeof setTimeout> | undefined;
+if (retentionIntervalMs > 0) {
+  const scheduleNext = () => {
+    retentionTimer = setTimeout(async () => {
+      await retention();
+      scheduleNext();
+    }, retentionIntervalMs);
+    retentionTimer.unref?.();
+  };
+  scheduleNext();
+  console.log(`retention jobs running every ${retentionIntervalMs}ms`);
+}
 
 // The built web client lives next to the server bundle (build/client).
 // Run from source there is no build, so the API runs without file serving
@@ -138,7 +157,7 @@ process.on("SIGTERM", async () => {
   if (stopping) return;
   stopping = true;
   console.log("turnip-farm shutting down");
-  clearInterval(retentionTimer);
+  if (retentionTimer) clearTimeout(retentionTimer);
   stopIngest?.();
   await server.stop();
   await sql.end();
@@ -148,5 +167,11 @@ process.on("SIGTERM", async () => {
 function parseIngestIntervalMs(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 30_000;
   const ms = Number(raw);
-  return Number.isInteger(ms) && ms >= 0 ? ms : 30_000;
+  return Number.isInteger(ms) && ms >= 0 && ms <= MAX_TIMER_MS ? ms : 30_000;
+}
+
+function parseRetentionIntervalMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 60 * 60 * 1000;
+  const ms = Number(raw);
+  return Number.isInteger(ms) && ms >= 0 && ms <= MAX_TIMER_MS ? ms : 60 * 60 * 1000;
 }

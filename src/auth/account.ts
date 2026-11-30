@@ -116,10 +116,10 @@ export async function deleteAccountData({ sql, r2, candidateKey }: AccountDataDe
 /** Accounts with no authenticated request or sign-in for this long are deleted (§1.2.17). */
 export const IDLE_ACCOUNT_MONTHS = 24;
 
-/** Most idle accounts one run deletes; the hourly schedule picks up the rest. */
+/** Most idle accounts one run deletes; the next retention run picks up the rest. */
 export const IDLE_ACCOUNT_BATCH = 100;
 
-// The hourly idle-account job (§1.2.17): deletes accounts idle for
+// The idle-account job (§1.2.17): deletes accounts idle for
 // IDLE_ACCOUNT_MONTHS through the same steps as DELETE /api/account. An
 // account that fails (Apple unreachable, R2 down) stays and is retried on
 // the next run. Logs carry counts only, never account ids (§8).

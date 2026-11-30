@@ -1,5 +1,5 @@
-// Retention purge (BACKEND_DESIGN.md §1.2.17, §4), at startup and hourly
-// from src/index.ts. Attribution is kept until the account is deleted, by
+// Retention purge (BACKEND_DESIGN.md §1.2.17, §4), at startup and on the
+// retention interval (RETENTION_INTERVAL_MS) from src/index.ts. Attribution is kept until the account is deleted, by
 // the user or after 24 months idle (src/auth/account.ts). The exception is
 // an account that never agreed to a disclosure saying so: it was told 30
 // days, so its attribution is still deleted 30 days after the source's last

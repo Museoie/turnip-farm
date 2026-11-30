@@ -296,7 +296,7 @@ export async function handleAdminSession(req: Request, deps: AdminAuthDeps): Pro
   return Response.json({ username: session.username, role: session.role }, { headers: NO_STORE });
 }
 
-/** Deletes expired admin sessions; run with the hourly retention jobs. */
+/** Deletes expired admin sessions; run with the retention jobs. */
 export async function purgeExpiredAdminSessions(sql: SQL): Promise<number> {
   const rows = await sql`DELETE FROM admin_sessions WHERE expires_at <= now() RETURNING id`;
   return rows.length;
