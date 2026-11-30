@@ -41,10 +41,9 @@ RUN apt-get update \
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY src/server-rust src/server-rust
 
-# The checks CI runs on the Rust server, but for the conformance suite, which
-# needs a database. Tested in release, which builds the dependencies once.
-RUN cargo clippy --locked --all-targets -- -D warnings
-RUN cargo test --locked --release
+# Build the release binaries. Clippy and the unit tests run in CI's
+# `conformance` job (which has a database); they do not run here, so
+# the image build stays a build and does not need a database.
 RUN cargo build --locked --release --bin turnip-farm-server --bin turnip-farm-healthcheck
 
 # The Debian release the Bun image runs on, and that the server is built on.

@@ -133,7 +133,12 @@ for (const { target, code, output } of results) {
   // test line still fails the run.
   if (target === "bun") {
     const failures = lines.filter((line) => line.startsWith("(fail)"));
-    const unexpected = failures.filter((line) => !line.includes("issue #97"));
+    // Match the full #97 test title, not the "issue #97" substring: a
+    // future test named e.g. "issue #970" must not be silently
+    // tolerated. The title is the one in tests/clips.test.ts.
+    const expected97Title =
+      "concurrent same-label replaces all succeed (issue #97): five parallel replaces with the same label set";
+    const unexpected = failures.filter((line) => !line.includes(expected97Title));
     if (failures.length > 0 && unexpected.length === 0) {
       console.log("(note) Bun fails only the known issue #97 test; not failing the run.");
       continue;

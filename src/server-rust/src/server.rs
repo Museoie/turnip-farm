@@ -645,7 +645,30 @@ async fn read_body_capped(mut body: Incoming) -> Result<Bytes, BodyRead> {
     Ok(Bytes::from(bytes))
 }
 
+/// The panic boundary for a whole request: rate limiting, body reading,
+/// and dispatch are all caught here, so a panic anywhere in request
+/// handling answers 500 instead of dropping the connection (a dropped
+/// connection surfaces on the client as ECONNRESET). The inner
+/// `catch_unwind` around `dispatch` stays so a handler panic is still
+/// logged with its method and path.
 async fn handle_request(
+    state: Arc<AppState>,
+    peer: Option<SocketAddr>,
+    request: HyperRequest<Incoming>,
+) -> Result<Response<Body>, std::convert::Infallible> {
+    match AssertUnwindSafe(handle_request_inner(state, peer, request))
+        .catch_unwind()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            eprintln!("request handler panicked outside dispatch");
+            Ok(ApiError::internal().into_response())
+        }
+    }
+}
+
+async fn handle_request_inner(
     state: Arc<AppState>,
     peer: Option<SocketAddr>,
     request: HyperRequest<Incoming>,
