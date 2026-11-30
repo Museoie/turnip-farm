@@ -8,10 +8,12 @@
 //!      checksum at PUT time), canonicalize to 10 Hz
 //!      (`canonicalize_staged`, gunzip cap 64 MiB; canonical size checked
 //!      against the same cap) and hash the canonical bytes.
-//!   2. Read the staged object again and PUT the canonical bytes to
-//!      `r2_key`, declaring that size and digest, so R2 refuses any byte
-//!      that differs. The S3 PUT is atomic, so a failed PUT leaves no
-//!      partial blob. Then set `sources.sha256` to the digest.
+//!   2. PUT the canonical bytes to `r2_key`, declaring that size and
+//!      digest, so R2 refuses any byte that differs. The S3 PUT is
+//!      atomic, so a failed PUT leaves no partial blob. Then set
+//!      `sources.sha256` to the digest. The canonical bytes are produced
+//!      once (step 1) and reused as the PUT body — the staged object is
+//!      never read or canonicalized a second time.
 //!   3. Delete the staged object (best-effort; a failed delete is retried
 //!      by the next poll — re-ingest is byte-identical, hence idempotent).
 //!
@@ -232,18 +234,13 @@ async fn ingest(
     let sha256_bytes: [u8; 32] = Sha256::digest(&canonical).into();
     let sha256_hex = hex::encode(sha256_bytes);
 
-    // Read and transform the staged object again, streaming the canonical
-    // bytes into a PUT to `r2_key` that declares that size and digest.
-    let again = read_staged(store, source_id).await?;
-    let Some((again_bytes, _)) = again else {
-        return Ok(IngestResult::NothingStaged);
-    };
-    let again_canonical =
-        canonicalize_staged(&again_bytes, MAX_CANONICAL_BLOB_BYTES).map_err(tkp1_failure)?;
+    // PUT the canonical bytes produced above, declaring that size and
+    // digest: the digest is computed from this same `canonical`, so the
+    // PUT body and the stored digest stay consistent.
     store
         .put(
             &r2_key,
-            BlobUpload::with_sha256(again_canonical, sha256_bytes),
+            BlobUpload::with_sha256(canonical, sha256_bytes),
             "application/gzip",
         )
         .await?;

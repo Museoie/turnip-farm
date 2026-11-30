@@ -180,14 +180,15 @@ All behaviour-preserving: the answers are the same, the shape differs.
   paths. `content-length` is not added to the signed headers on PUT;
   reqwest sets it from the sized body, so the wire bytes are identical.
   `BlobUpload` has no `size` field — the body is a `Vec<u8>`, so
-  `size == body.len()` by construction. `canonicalize_staged` is batch,
-  not streaming, but the resampled frame count is bounded before
-  allocating: an input whose canonical plain bytes would exceed 64 MiB
-  is rejected while the encoded bytes are still small. Known exception,
-  recorded in `docs/BACKEND_DESIGN.md` item 30: a 200,000-frame ingest
-  holds about 350 MiB (Bun: 126.7 MiB) because the staged blob is
-  buffered several times; fixing that needs a streaming ingest rewrite.
-  Clock injection is a
+  `size == body.len()` by construction. `canonicalize_staged` streams
+  internally (one frame at a time, 64 KiB deflate blocks, byte-identical
+  output), and the resampled frame count is bounded from the header
+  before any frame is read: an input whose canonical plain bytes would
+  exceed 64 MiB is rejected while the encoded bytes are still small. A
+  200,000-frame ingest still exceeds the 64 MiB budget (about 90–105
+  MiB measured; Bun measures about 125–170 MiB there), because the
+  staged bytes (27 MB) and the canonical gzip (27 MB) are both held
+  whole — see `docs/BACKEND_DESIGN.md` item 30. Clock injection is a
   `fn() -> DateTime<Utc>` (`with_clock`); production uses `Utc::now`.
 - **Auth:** the JWKS cache is Apple identity-token only and a refetch
   replaces the key set wholesale (never merging by `kid`); the admin

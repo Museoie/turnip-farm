@@ -403,10 +403,16 @@ Two departures from the master plan's label draft follow from this:
     source's ingest — take turns through a single slot so their peaks
     never add up, staged blobs are capped at 64 MiB, and the server
     allocates with mimalloc, which hands freed memory back to the
-    system. Known exception: a 200,000-frame ingest exceeds the budget
-    today (about 350 MiB) because `canonicalize_staged` buffers the
-    staged blob several times; fixing that needs a streaming ingest
-    rewrite, out of scope for the port.
+    system. Known exception: a 200,000-frame ingest still exceeds the
+    budget (about 90–105 MiB measured, against about 350 MiB before the
+    streaming rewrite; Bun measures about 125–170 MiB there) because
+    the staged bytes (27 MB) and the canonical gzip (27 MB) are both
+    held whole. `canonicalize_staged` streams the transform itself —
+    gunzipping one frame at a time and emitting canonical plain bytes
+    into 64 KiB deflate blocks, byte-identical output — and the worker
+    canonicalizes once and reuses those bytes as the PUT body, so the
+    peak is the two blobs plus the server baseline, not several copies
+    of each.
 
 ## 2. Conventions
 

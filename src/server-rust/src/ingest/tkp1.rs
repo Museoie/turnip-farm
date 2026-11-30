@@ -3,15 +3,14 @@
 //! re-exported here. Ported from `src/ingest/tkp1.ts`.
 //!
 //! The Bun original streams (`canonicalizeStaged` over a `ReadableStream`)
-//! because a staged upload is never held whole; these Rust functions take
-//! whole byte slices instead — the caller (`R2BlobStore::get` + the worker)
-//! already caps the staged download at 64 MiB. The batch form still holds
-//! the gunzipped plain bytes, the decoded and resampled frames, and the
-//! encoded canonical bytes in memory, so `canonicalize_staged` bounds the
-//! resampled frame count from the declared header before allocating those
-//! vectors: a highly-compressible staged blob that would resample past the
-//! cap is rejected instead of expanding in memory. `canonicalize_staged`
-//! is the batch equivalent of `canonicalizeStaged`.
+//! because a staged upload is never held whole; `canonicalize_staged`
+//! streams the same way internally — gunzipping one frame at a time and
+//! emitting canonical plain bytes into 64 KiB deflate blocks — so the
+//! only whole blobs in memory are the staged bytes the caller holds and
+//! the canonical gzip this returns. The resampled frame count is bounded
+//! from the declared header before any frame is read: a
+//! highly-compressible staged blob that would resample past the cap is
+//! rejected instead of expanding in memory.
 
 pub use crate::ingest::tkp1_codec::*;
 
@@ -68,12 +67,39 @@ const fn crc32_table() -> [u32; 256] {
 
 static CRC32_TABLE: [u32; 256] = crc32_table();
 
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+/// Streaming CRC-32 (IEEE, the gzip checksum): `update` folds each
+/// chunk in as it is emitted, `finalize` yields the checksum. The
+/// one-shot `crc32_ieee` below is a thin wrapper over this.
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Crc32 { state: 0xFFFF_FFFF }
     }
-    !crc
+
+    pub fn update(&mut self, data: &[u8]) {
+        for &b in data {
+            self.state = CRC32_TABLE[((self.state ^ b as u32) & 0xFF) as usize] ^ (self.state >> 8);
+        }
+    }
+
+    pub fn finalize(self) -> u32 {
+        !self.state
+    }
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finalize()
 }
 
 /// Resamples to the canonical 10 Hz grid (POSE_FORMAT.md §6) one source
@@ -296,32 +322,245 @@ pub fn gunzip_capped(gzipped: &[u8], max_bytes: u64) -> Result<Vec<u8>, Tkp1Erro
     Ok(out)
 }
 
+/// What `read_exact_tracked` found: the buffer filled, or the gunzipped
+/// stream ended first. On an early end the caller knows exactly how many
+/// plain bytes arrived (`total_plain`), so it can report the same
+/// size errors `decode_tkp1` would.
+enum ReadExact {
+    Complete,
+    Eof,
+}
+
+/// Fill `buf` from the gunzipped stream, counting plain bytes into
+/// `total_plain` and failing once they pass `max_bytes` — the same
+/// "staged decompressed size exceeds {max_bytes} bytes" cap
+/// `gunzip_capped` enforces. Any decoder error is the same "not valid
+/// gzip" failure.
+fn read_exact_tracked(
+    decoder: &mut MultiGzDecoder<&[u8]>,
+    mut buf: &mut [u8],
+    total_plain: &mut u64,
+    max_bytes: u64,
+) -> Result<ReadExact, Tkp1Error> {
+    while !buf.is_empty() {
+        match decoder.read(buf) {
+            Ok(0) => return Ok(ReadExact::Eof),
+            Ok(n) => {
+                *total_plain += n as u64;
+                if *total_plain > max_bytes {
+                    return Err(Tkp1Error::new(format!(
+                        "staged decompressed size exceeds {max_bytes} bytes"
+                    )));
+                }
+                let tmp = buf;
+                buf = &mut tmp[n..];
+            }
+            Err(_) => {
+                return Err(Tkp1Error::new("staged object is not valid gzip"));
+            }
+        }
+    }
+    Ok(ReadExact::Complete)
+}
+
+/// Drain the rest of the gunzipped stream without keeping it, counting
+/// plain bytes into `total_plain` and failing once they pass
+/// `max_bytes` — the same "staged decompressed size exceeds
+/// {max_bytes} bytes" cap `gunzip_capped` enforces. Used when a
+/// resampled-bound failure is already known: the batch form gunzips the
+/// whole blob before it ever checks the resampled bound, so an
+/// over-cap expansion must report the gunzip failure, not the
+/// resampled one — and a corrupt stream must report invalid gzip.
+/// Only once the stream ends cleanly within the cap does the caller
+/// return its own error.
+fn drain_to_eof(
+    decoder: &mut MultiGzDecoder<&[u8]>,
+    total_plain: &mut u64,
+    max_bytes: u64,
+) -> Result<(), Tkp1Error> {
+    let mut chunk = [0u8; 65536];
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                *total_plain += n as u64;
+                if *total_plain > max_bytes {
+                    return Err(Tkp1Error::new(format!(
+                        "staged decompressed size exceeds {max_bytes} bytes"
+                    )));
+                }
+            }
+            Err(_) => {
+                return Err(Tkp1Error::new("staged object is not valid gzip"));
+            }
+        }
+    }
+}
+
+/// Fold `bytes` into the canonical plain stream: update the running CRC
+/// and plain-byte count, append to the 64 KiB accumulator, and compress
+/// each full block with a fresh deflate stream + `Z_SYNC_FLUSH` — the
+/// same block boundaries `canonical_gzip` produces over the whole plain
+/// bytes, so the output is byte-identical. A frame straddling a block
+/// boundary is split at the byte level by the accumulator.
+fn emit_plain(
+    acc: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    crc: &mut Crc32,
+    plain_len: &mut u64,
+    bytes: &[u8],
+) {
+    crc.update(bytes);
+    *plain_len += bytes.len() as u64;
+    acc.extend_from_slice(bytes);
+    while acc.len() >= GZIP_BLOCK_BYTES {
+        let block: Vec<u8> = acc.drain(..GZIP_BLOCK_BYTES).collect();
+        out.extend_from_slice(&deflate_sync_flush(&block));
+    }
+}
+
 /// The canonical `.tkp1.gz` for a staged upload: gunzip under a hard
 /// output cap, decode fail-closed, resample to 10 Hz, encode, gzip
-/// (mtime = 0). Batch equivalent of `canonicalizeStaged` in `tkp1.ts`.
+/// (mtime = 0). Streaming equivalent of `canonicalizeStaged` in
+/// `tkp1.ts`: the gunzipped stream is read one frame at a time, each
+/// source frame is resampled as it arrives, and the canonical plain
+/// bytes are compressed block by block as they are emitted — no
+/// intermediate (gunzipped plain bytes, decoded frames, encoded plain
+/// bytes) is ever held whole. The returned bytes are byte-identical to
+/// the batch form (`canonicalize_decoded` over the decoded blob).
 pub fn canonicalize_staged(staged_gzipped: &[u8], max_bytes: u64) -> Result<Vec<u8>, Tkp1Error> {
-    let plain = gunzip_capped(staged_gzipped, max_bytes)?;
-    // Bound the decoded and resampled frame counts from the declared
-    // header BEFORE `decode_tkp1` allocates the frame vectors: the
-    // gunzip cap bounds the staged plain bytes, but at 1 Hz the resampled
-    // output is ~10x the input, so only the resampled count bounds the
-    // allocations below. A blob whose canonical plain bytes would exceed
-    // `max_bytes` is rejected here, while the encoded bytes are still
-    // unallocated. Short inputs fall through to `decode_tkp1`, which
-    // reports them the same way it always did.
-    if plain.len() >= TKP1_HEADER_BYTES {
-        let (frame_count, rate_hz) = decode_tkp1_header(&plain)?;
-        let out_count = resampled_frame_count(rate_hz, frame_count)?;
-        let canonical_plain_bytes =
-            TKP1_HEADER_BYTES as u64 + TKP1_FRAME_BYTES as u64 * out_count as u64;
-        if canonical_plain_bytes > max_bytes {
+    let mut decoder = MultiGzDecoder::new(staged_gzipped);
+    let mut total_plain: u64 = 0;
+
+    // The 24-byte header, validated before any frame is read — so the
+    // resampled bound below runs before the frames are allocated, and a
+    // short input fails with the same message `decode_tkp1` gives it.
+    // The gunzip cap is enforced while the header itself arrives, so a
+    // zip bomb still fails as an over-cap expansion, not a bad header.
+    let mut header = [0u8; TKP1_HEADER_BYTES];
+    match read_exact_tracked(&mut decoder, &mut header, &mut total_plain, max_bytes)? {
+        ReadExact::Complete => {}
+        ReadExact::Eof => {
             return Err(Tkp1Error::new(format!(
-                "resampled blob size {canonical_plain_bytes} exceeds {max_bytes} bytes"
+                "too short for a header ({total_plain} bytes)"
             )));
         }
     }
-    let decoded = decode_tkp1(&plain)?;
-    canonicalize_decoded(&decoded)
+    let (frame_count, rate_hz) = decode_tkp1_header(&header)?;
+    let out_count = resampled_frame_count(rate_hz, frame_count)?;
+    let canonical_plain_bytes =
+        TKP1_HEADER_BYTES as u64 + TKP1_FRAME_BYTES as u64 * out_count as u64;
+    if canonical_plain_bytes > max_bytes {
+        // Drain first: the gunzip cap outranks the resampled bound (see
+        // `drain_to_eof`), so an over-cap expansion reports that, and
+        // this error only surfaces for a stream that fits the cap.
+        drain_to_eof(&mut decoder, &mut total_plain, max_bytes)?;
+        return Err(Tkp1Error::new(format!(
+            "resampled blob size {canonical_plain_bytes} exceeds {max_bytes} bytes"
+        )));
+    }
+    if out_count > MAX_CANONICAL_FRAMES {
+        drain_to_eof(&mut decoder, &mut total_plain, max_bytes)?;
+        return Err(Tkp1Error::new(format!(
+            "resampled frame count {out_count} exceeds {MAX_CANONICAL_FRAMES}"
+        )));
+    }
+
+    let mut resampler = CanonicalResampler::new(rate_hz, frame_count)?;
+    // The canonical gzip is the return value, so it is held whole; size
+    // it from the staged bytes plus slack that scales with the canonical
+    // plain bytes. A fresh compressor per 64 KiB block loses a few dozen
+    // bytes of Huffman efficiency per block against the staged
+    // single-stream gzip, so the canonical bytes run slightly larger than
+    // the staged ones (32 KiB larger at 200,000 frames) — without the
+    // slack the output Vec reallocs once near the end, transiently
+    // holding both the old and the doubled capacity.
+    let mut out = Vec::with_capacity(
+        staged_gzipped.len() + canonical_plain_bytes as usize / 512 + GZIP_BLOCK_BYTES,
+    );
+    out.extend_from_slice(&GZIP_HEADER);
+    let mut crc = Crc32::new();
+    let mut plain_len: u64 = 0;
+    let mut acc: Vec<u8> = Vec::with_capacity(GZIP_BLOCK_BYTES);
+    emit_plain(
+        &mut acc,
+        &mut out,
+        &mut crc,
+        &mut plain_len,
+        &encode_tkp1_header(out_count, rate_hz),
+    );
+
+    let mut frame_buf = [0u8; TKP1_FRAME_BYTES];
+    for _ in 0..frame_count {
+        match read_exact_tracked(&mut decoder, &mut frame_buf, &mut total_plain, max_bytes)? {
+            ReadExact::Complete => {}
+            ReadExact::Eof => {
+                // A truncated frame: the total plain bytes are known, so
+                // report the same exact-size failure `decode_tkp1` gives.
+                let expected =
+                    TKP1_HEADER_BYTES as u64 + TKP1_FRAME_BYTES as u64 * frame_count as u64;
+                return Err(Tkp1Error::new(format!(
+                    "size {total_plain} != 24 + 204*{frame_count} ({expected})"
+                )));
+            }
+        }
+        for frame in resampler.push(&frame_buf) {
+            emit_plain(&mut acc, &mut out, &mut crc, &mut plain_len, &frame);
+        }
+    }
+    resampler.finish()?;
+
+    // Trailing data fails closed, like `decode_tkp1`'s exact-size check:
+    // one more byte is enough to reject, but drain the rest (bounded by
+    // the gunzip cap) so the reported size is the true plain size.
+    let mut one = [0u8; 1];
+    match decoder.read(&mut one) {
+        Ok(0) => {}
+        Ok(_) => {
+            total_plain += 1;
+            if total_plain > max_bytes {
+                return Err(Tkp1Error::new(format!(
+                    "staged decompressed size exceeds {max_bytes} bytes"
+                )));
+            }
+            let mut chunk = [0u8; 65536];
+            loop {
+                match decoder.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_plain += n as u64;
+                        if total_plain > max_bytes {
+                            return Err(Tkp1Error::new(format!(
+                                "staged decompressed size exceeds {max_bytes} bytes"
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(Tkp1Error::new("staged object is not valid gzip"));
+                    }
+                }
+            }
+            let expected = TKP1_HEADER_BYTES as u64 + TKP1_FRAME_BYTES as u64 * frame_count as u64;
+            return Err(Tkp1Error::new(format!(
+                "size {total_plain} != 24 + 204*{frame_count} ({expected})"
+            )));
+        }
+        Err(_) => {
+            return Err(Tkp1Error::new("staged object is not valid gzip"));
+        }
+    }
+
+    // The final partial block (none when the plain bytes end exactly on a
+    // block boundary), then the empty finished block and the CRC + size
+    // trailer — the pinned framing `canonical_gzip` produces.
+    if !acc.is_empty() {
+        let block = acc.clone();
+        out.extend_from_slice(&deflate_sync_flush(&block));
+    }
+    out.extend_from_slice(&deflate_finish_empty());
+    out.extend_from_slice(&crc.finalize().to_le_bytes());
+    out.extend_from_slice(&(plain_len as u32).to_le_bytes());
+    Ok(out)
 }
 
 /// Resample + encode + canonical-gzip for an already-decoded blob.
@@ -608,6 +847,33 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_staged_streaming_matches_the_batch_path_on_a_large_blob() {
+        // 10,000 frames: the canonical plain bytes cross many 64 KiB
+        // deflate blocks, and frames straddle block boundaries (204 does
+        // not divide 65536), at both a passthrough rate and a resampling
+        // rate. The streaming canonicalize must equal the batch path —
+        // decode, resample, encode, canonical-gzip whole — byte for byte.
+        for rate_hz in [10.0f32, 30.0] {
+            let blob = make_blob(10_000, rate_hz, |i, k| {
+                (
+                    ((i as f64 / 7.0 + k as f64).sin() * 0.5) as f32,
+                    ((i as f64 / 5.0 + k as f64).cos() * 0.5) as f32,
+                    if i % 13 == 0 { 0.0 } else { 0.9 },
+                )
+            });
+            let staged = gzip_plain(&blob);
+            let streamed =
+                canonicalize_staged(&staged, crate::r2::MAX_CANONICAL_BLOB_BYTES).unwrap();
+            let batched = canonicalize_decoded(&decode_tkp1(&blob).unwrap()).unwrap();
+            assert_eq!(
+                streamed, batched,
+                "rate {rate_hz} diverged from the batch path"
+            );
+            assert_eq!(gunzip(&streamed), gunzip(&batched));
+        }
+    }
+
+    #[test]
     fn canonicalize_staged_rejects_non_gzip() {
         let err =
             canonicalize_staged(b"not gzip", crate::r2::MAX_CANONICAL_BLOB_BYTES).unwrap_err();
@@ -649,6 +915,27 @@ mod tests {
         });
         let err = canonicalize_staged(&gzip_plain(&blob), 5_000).unwrap_err();
         assert!(err.to_string().contains("exceeds 5000 bytes"), "{err}");
+    }
+
+    #[test]
+    fn canonicalize_staged_gunzip_cap_outranks_the_resampled_bound() {
+        // 20 frames at 1 Hz: 4,104 plain bytes, but 191 canonical frames
+        // (38,988 plain bytes). With a 100-byte cap both bounds trip —
+        // the batch form gunzips first, so the expansion error wins over
+        // the resampled one.
+        let blob = make_blob(20, 1.0, |i, k| {
+            if k == 0 {
+                (i as f32, 0.5, 0.9)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        });
+        let err = canonicalize_staged(&gzip_plain(&blob), 100).unwrap_err();
+        assert!(err.to_string().contains("exceeds 100 bytes"), "{err}");
+        assert!(
+            err.to_string().contains("staged decompressed size"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -717,5 +1004,18 @@ mod tests {
     fn crc32_matches_the_known_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF43926);
         assert_eq!(crc32_ieee(b""), 0);
+    }
+
+    #[test]
+    fn crc32_streaming_matches_the_one_shot_value() {
+        let data = b"123456789";
+        let mut crc = Crc32::new();
+        for chunk in data.chunks(3) {
+            crc.update(chunk);
+        }
+        assert_eq!(crc.finalize(), crc32_ieee(data));
+        let mut empty = Crc32::new();
+        empty.update(b"");
+        assert_eq!(empty.finalize(), 0);
     }
 }
