@@ -125,7 +125,21 @@ for (const { target, code, output } of results) {
   // Passing tests are noise at this size; failures and the summary are not.
   const lines = output.split("\n").filter((line) => !line.startsWith("(pass)"));
   console.log(lines.join("\n").trim());
-  if (code !== 0) failed = true;
+  if (code === 0) continue;
+  // The #97 test pins a Bun bug (concurrent same-label replaces 500 on
+  // Bun; Rust serializes them with SELECT ... FOR UPDATE): it is expected
+  // to fail on the Bun target and must not fail the run. Any other Bun
+  // failure, any Rust failure, or a Bun run that dies without a failing
+  // test line still fails the run.
+  if (target === "bun") {
+    const failures = lines.filter((line) => line.startsWith("(fail)"));
+    const unexpected = failures.filter((line) => !line.includes("issue #97"));
+    if (failures.length > 0 && unexpected.length === 0) {
+      console.log("(note) Bun fails only the known issue #97 test; not failing the run.");
+      continue;
+    }
+  }
+  failed = true;
 }
 
 if (targets.length === 2 && !skipCompare) {

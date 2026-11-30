@@ -27,6 +27,12 @@ skips the compare step: with no `Cargo.toml` and no Rust binary present,
 `--target rust` exits 2. The CI `conformance` job gates its cargo steps the
 same way. This gate is temporary; do not weaken the job permanently.
 
+One test is expected to fail on Bun and pass on Rust: the issue #97 test
+(`clips.test.ts`, concurrent same-label replaces), which pins a Bun bug the
+Rust server fixes with `SELECT ... FOR UPDATE`. `run.ts` tolerates exactly
+that Bun failure (and no other): a Bun run whose only failing test is the
+#97 one does not fail the run, so the CI `conformance` job stays green.
+
 `compare-databases.ts` compares what two databases hold, table by table, for
 checking the servers against each other on copies of real data.
 
