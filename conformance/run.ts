@@ -133,9 +133,9 @@ for (const { target, code, output } of results) {
   // test line still fails the run.
   if (target === "bun") {
     const failures = lines.filter((line) => line.startsWith("(fail)"));
-    // Match the full #97 test title, not the "issue #97" substring: a
-    // future test named e.g. "issue #970" must not be silently
-    // tolerated. The title is the one in tests/clips.test.ts.
+    // Match the full test title, not a substring: a future test with a
+    // similar name must not be silently tolerated. The title is the one
+    // in tests/clips.test.ts.
     const expected97Title =
       "concurrent same-label replaces all succeed (issue #97): five parallel replaces with the same label set";
     const unexpected = failures.filter((line) => !line.includes(expected97Title));

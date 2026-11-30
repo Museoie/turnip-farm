@@ -153,9 +153,10 @@ jobs:
   # is never pushed.
   image:
     runs-on: ubuntu-latest
-    # The Rust image runs clippy + the release test suite + a release
-    # build from a cold cache; that does not fit in the Bun image's
-    # 10 minutes.
+    # The Rust image builds a release binary from a cold cache (the
+    # native dependencies compile here); that does not fit in the Bun
+    # image's 10 minutes. Clippy and the unit tests run in the
+    # `conformance` job, not in this build.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

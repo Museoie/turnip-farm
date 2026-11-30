@@ -218,11 +218,7 @@ impl TokenBucket {
     }
 
     fn refilled(&self, state: &BucketState, now: u64) -> f64 {
-        // `saturating_sub`: the wall clock can jump backward (NTP, VM
-        // time sync), and a backward jump must refill nothing — never
-        // panic. A plain `now - updated_at_ms` underflows on any backward
-        // jump and, in debug builds, panics and poisons the bucket lock,
-        // which used to reset every later connection (ECONNRESET).
+        // A backward or reordered `now` must refill nothing, never panic.
         (self.0.capacity).min(
             state.tokens
                 + ((now.saturating_sub(state.updated_at_ms)) as f64 * self.0.refill_per_minute)
@@ -232,7 +228,6 @@ impl TokenBucket {
 
     /// Consumes one token for `key`; false when the bucket is empty.
     pub fn take(&self, key: &str) -> bool {
-        let now = (self.0.now)();
         // Recover a poisoned lock instead of panicking on it: the bucket
         // state stays usable, so one panic elsewhere can never take the
         // rate limiter (and every connection) down with it.
@@ -241,6 +236,11 @@ impl TokenBucket {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Read `now` under the lock: two tasks racing here must see a
+        // monotonic `now`, or a task that read `now` first and took the
+        // lock second could meet an `updated_at_ms` the other task just
+        // stored from a later `now`.
+        let now = (self.0.now)();
         let mut bucket = state.get(key).copied().unwrap_or(BucketState {
             tokens: self.0.capacity,
             updated_at_ms: now,
@@ -285,7 +285,8 @@ impl TokenBucket {
             return;
         }
         let full_after_ms = ((self.0.capacity / self.0.refill_per_minute) * 60_000.0) as u64;
-        state.retain(|_, bucket| now - bucket.updated_at_ms <= full_after_ms);
+        // As in `refilled`: a backward or reordered `now` must not panic.
+        state.retain(|_, bucket| now.saturating_sub(bucket.updated_at_ms) <= full_after_ms);
     }
 }
 
@@ -348,10 +349,7 @@ mod tests {
 
     #[test]
     fn a_backward_clock_jump_refills_nothing_and_does_not_panic() {
-        // The wall clock can jump backward (NTP, VM time sync). The
-        // refill math must not underflow (debug builds panic on u64
-        // subtraction overflow, which poisoned the bucket lock and reset
-        // every later connection with ECONNRESET).
+        // A `now` behind `updated_at_ms` must refill nothing, never panic.
         let (now, t) = clock(60_000);
         let bucket = TokenBucket::with_clock(1, 60, now);
         assert!(bucket.take("u"));
