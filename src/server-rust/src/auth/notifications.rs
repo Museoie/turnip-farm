@@ -75,12 +75,15 @@ fn payload_validation_error() -> Response<Body> {
     .into_response()
 }
 
-pub async fn handle_apple_notifications(state: Arc<AppState>, request: Request) -> Response<Body> {
+pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Request) -> Response<Body> {
     let cap = body_cap_for(&request.method, &request.path);
-    if request.body.len() > cap {
-        return ApiError::body_too_large(cap).into_response();
-    }
-    let body: Value = match serde_json::from_slice(&request.body) {
+    // The body carries the signed payload: there is no earlier auth to
+    // run, so this is the first step, capped at the route cap.
+    let bytes = match request.read_body(cap).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error.into_body_error(cap).into_response(),
+    };
+    let body: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(_) => return payload_validation_error(),
     };

@@ -100,10 +100,14 @@ impl RateLimits {
     }
 }
 
-/// The cached JWKS for Apple + the admin auth service.
-/// `auth` owns the fetch/refresh logic; this struct only
-/// reserves the slot so the cache is shared across requests instead of
-/// fetched per request.
+/// The cached JWKS for Apple identity tokens only. `auth` owns the
+/// fetch/refresh logic; this struct only reserves the slot so the cache
+/// is shared across requests instead of fetched per request. A refetch
+/// replaces the key set wholesale (`fetch_jwks` assigns `cache.keys`),
+/// never merging by `kid`. Notifications have their own cache
+/// (`notification_jwks_cache`); the admin auth service does not use a
+/// JWKS cache here at all — its keys live in its own per-process
+/// registry in `auth/auth_client.rs`.
 #[derive(Default)]
 pub struct JwksCache {
     /// The keys, as decoded JSON, in the order the JWKS listed them.
@@ -148,21 +152,37 @@ pub struct AppState {
 // Requests and handlers
 // ---------------------------------------------------------------------------
 
-/// One request, as a handler sees it: the body is already read (capped at
-/// 1 MiB by the server — see `MAX_REQUEST_BODY_BYTES`), the path is
-/// normalized (see `normalize_path`), and `params` holds the `:name`
-/// captures from the route pattern that matched.
+/// One request, as a handler sees it: the body stream is still unread —
+/// the server never reads it (see `handle_request_inner`); a handler
+/// reads it, after authenticating, through `read_body` (or the JSON
+/// readers built on it), capped at its route cap. The path is normalized
+/// (see `normalize_path`), and `params` holds the `:name` captures from
+/// the route pattern that matched.
 pub struct Request {
     pub method: Method,
     pub path: String,
     pub query: String,
     pub headers: HeaderMap,
     pub peer: Option<SocketAddr>,
-    pub body: Bytes,
+    /// The unread request body, if any. `None` on a request built without
+    /// one (tests); a handler that reads it takes it, so a second read
+    /// sees an empty body.
+    pub body: Option<Incoming>,
     pub params: HashMap<String, String>,
 }
 
 impl Request {
+    /// Reads the unread body, stopping past `max_bytes` (see
+    /// `read_body_capped`): at most the route cap is ever held, and a
+    /// body that does not arrive within `BODY_READ_TIMEOUT` is
+    /// `BodyReadError::Timeout`. A request with no body reads as empty.
+    pub async fn read_body(&mut self, max_bytes: usize) -> Result<Bytes, BodyReadError> {
+        match self.body.take() {
+            Some(body) => read_body_capped(body, max_bytes).await,
+            None => Ok(Bytes::new()),
+        }
+    }
+
     /// The path segments, the way `src/app.ts` splits the pathname
     /// (`pathname.split("/").filter(Boolean)`).
     pub fn segments(&self) -> Vec<&str> {
@@ -479,23 +499,134 @@ pub fn body_cap_for(method: &Method, path: &str) -> usize {
     }
 }
 
+/// Why reading a request body failed. Distinct from `ApiError`: a body
+/// past the 1 MiB global cap and a body that never arrives are bare
+/// responses (413 / 408, `connection: close`), not farm error shapes.
+pub enum BodyReadError {
+    /// The body passed the route's cap (`max_bytes`).
+    OverCap,
+    /// The body passed the 1 MiB global cap.
+    TooLarge,
+    /// The body did not arrive within `BODY_READ_TIMEOUT`.
+    Timeout,
+    /// The stream itself failed.
+    Failed,
+}
+
+impl BodyReadError {
+    /// The handler's answer for a failed read at the route's cap: over
+    /// the route cap is the route's 422, over the global cap is the bare
+    /// 413, a timeout is the bare 408, a stream failure is a 500.
+    pub fn into_body_error(self, max_bytes: usize) -> BodyError {
+        match self {
+            BodyReadError::OverCap => BodyError::Api(ApiError::body_too_large(max_bytes)),
+            BodyReadError::TooLarge => BodyError::TooLarge,
+            BodyReadError::Timeout => BodyError::Timeout,
+            BodyReadError::Failed => BodyError::Api(ApiError::internal()),
+        }
+    }
+}
+
+/// Why a JSON body read failed, as the handler answers it: an `ApiError`
+/// renders in the farm error shape; the other two are the bare 413 / 408.
+pub enum BodyError {
+    Api(ApiError),
+    TooLarge,
+    Timeout,
+}
+
+impl BodyError {
+    pub fn into_response(self) -> Response<Body> {
+        match self {
+            BodyError::Api(error) => error.into_response(),
+            BodyError::TooLarge => too_large_response(),
+            BodyError::Timeout => body_timeout_response(),
+        }
+    }
+}
+
+impl From<ApiError> for BodyError {
+    fn from(error: ApiError) -> Self {
+        BodyError::Api(error)
+    }
+}
+
+impl From<BodyError> for Response<Body> {
+    fn from(error: BodyError) -> Self {
+        error.into_response()
+    }
+}
+
+/// Reads the request body, stopping past `max_bytes`: the read is
+/// abandoned as soon as the running total passes the cap, so an oversized
+/// body is never held whole (the way Bun's `readJsonObject` abandons at
+/// the cap), and the whole read has `BODY_READ_TIMEOUT` to arrive. Past
+/// the route cap is `OverCap`; past the 1 MiB global cap — which only a
+/// 1 MiB route can reach, since every other route abandons first — is
+/// `TooLarge`, the bare 413.
+async fn read_body_capped(mut body: Incoming, max_bytes: usize) -> Result<Bytes, BodyReadError> {
+    let read = async {
+        let mut bytes = Vec::new();
+        loop {
+            match body.frame().await {
+                None => break,
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if bytes.len() + data.len() > max_bytes {
+                            return Err(if max_bytes >= MAX_REQUEST_BODY_BYTES {
+                                BodyReadError::TooLarge
+                            } else {
+                                BodyReadError::OverCap
+                            });
+                        }
+                        bytes.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(_)) => return Err(BodyReadError::Failed),
+            }
+        }
+        Ok(Bytes::from(bytes))
+    };
+    match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+        Ok(result) => result,
+        Err(_) => Err(BodyReadError::Timeout),
+    }
+}
+
 /// Parses a JSON object body of at most `max_bytes`, the way
 /// `readJsonObject` in `src/contrib/validate.ts` does: over the cap is a
 /// 422 with `details.maxBytes`; anything that is not a JSON object is a
-/// 422 "body must be a JSON object". The body is already in memory, capped
-/// at 1 MiB by the server, so this never reads the socket.
-pub fn read_json_body(request: &Request, max_bytes: usize) -> Result<Value, ApiError> {
-    if request.body.len() > max_bytes {
+/// 422 "body must be a JSON object". Pure: the caller has already read
+/// the bytes (capped), this only parses them.
+pub fn parse_json_body(bytes: &[u8], max_bytes: usize) -> Result<Value, ApiError> {
+    if bytes.len() > max_bytes {
         return Err(ApiError::body_too_large(max_bytes));
     }
-    match serde_json::from_slice::<Value>(&request.body) {
-        Ok(Value::Object(_)) => Ok(serde_json::from_slice(&request.body)
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(_)) => Ok(serde_json::from_slice(bytes)
             .expect("the body just parsed as a JSON object")),
         _ => Err(ApiError::new(
             ErrorCode::ValidationError,
             "body must be a JSON object",
         )),
     }
+}
+
+/// Reads a request's JSON object body, capped at `max_bytes` and wrapped
+/// in `BODY_READ_TIMEOUT` — the async step that reads the stream, so the
+/// handler authenticates before any body byte is read. Over the route cap
+/// is a 422 with `details.maxBytes`; over the 1 MiB global cap is the bare
+/// 413; a body that does not arrive in time is the bare 408; anything
+/// that is not a JSON object is a 422 "body must be a JSON object".
+pub async fn read_json_body(
+    request: &mut Request,
+    max_bytes: usize,
+) -> Result<Value, BodyError> {
+    let bytes = request
+        .read_body(max_bytes)
+        .await
+        .map_err(|error| error.into_body_error(max_bytes))?;
+    parse_json_body(&bytes, max_bytes).map_err(BodyError::Api)
 }
 
 // ---------------------------------------------------------------------------
@@ -620,37 +751,12 @@ fn body_timeout_response() -> Response<Body> {
     response
 }
 
-enum BodyRead {
-    TooLarge,
-    Failed,
-}
-
-/// Reads the request body, stopping past the 1 MiB global cap.
-async fn read_body_capped(mut body: Incoming) -> Result<Bytes, BodyRead> {
-    let mut bytes = Vec::new();
-    loop {
-        match body.frame().await {
-            None => break,
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    if bytes.len() + data.len() > MAX_REQUEST_BODY_BYTES {
-                        return Err(BodyRead::TooLarge);
-                    }
-                    bytes.extend_from_slice(&data);
-                }
-            }
-            Some(Err(_)) => return Err(BodyRead::Failed),
-        }
-    }
-    Ok(Bytes::from(bytes))
-}
-
-/// The panic boundary for a whole request: rate limiting, body reading,
-/// and dispatch are all caught here, so a panic anywhere in request
-/// handling answers 500 instead of dropping the connection (a dropped
-/// connection surfaces on the client as ECONNRESET). The inner
-/// `catch_unwind` around `dispatch` stays so a handler panic is still
-/// logged with its method and path.
+/// The panic boundary for a whole request: rate limiting and dispatch
+/// are all caught here, so a panic anywhere in request handling answers
+/// 500 instead of dropping the connection (a dropped connection surfaces
+/// on the client as ECONNRESET). The inner `catch_unwind` around
+/// `dispatch` stays so a handler panic is still logged with its method
+/// and path.
 async fn handle_request(
     state: Arc<AppState>,
     peer: Option<SocketAddr>,
@@ -675,16 +781,8 @@ async fn handle_request_inner(
 ) -> Result<Response<Body>, std::convert::Infallible> {
     let (parts, body) = request.into_parts();
     let path = normalize_path(parts.uri.path());
-    // The per-IP rate limit runs before the body is read: a request over
-    // its bucket is refused without buffering up to 1 MiB of body first.
-    // Authentication stays in the handlers — each route authenticates a
-    // different way (client bearer, admin session, Apple token) and runs
-    // before it parses the body, so moving it ahead of the read would
-    // duplicate every handler's auth and run it twice. The body read
-    // itself stays at the 1 MiB global cap for the same reason: handlers
-    // enforce their route cap (64 KiB / 128 KiB / 1 MiB) with a 422 after
-    // authenticating, so answering over-cap at the server layer would flip
-    // unauthenticated + over-cap requests from 401 to 422.
+    // The per-IP rate limit runs before any body byte is read: a request
+    // over its bucket is refused without buffering any body first.
     if let Some(response) =
         rate_limit_response(&state, peer, &parts.headers, &parts.method, &path)
     {
@@ -701,19 +799,27 @@ async fn handle_request_inner(
             return Ok(too_large_response());
         }
     }
-    let body = match tokio::time::timeout(BODY_READ_TIMEOUT, read_body_capped(body)).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(BodyRead::TooLarge)) => return Ok(too_large_response()),
-        Ok(Err(BodyRead::Failed)) => return Ok(ApiError::internal().into_response()),
-        Err(_) => return Ok(body_timeout_response()),
-    };
+    // The body is NOT read here: it stays unread on the request, and each
+    // handler reads it — after authenticating — capped at its route cap
+    // (`read_json_body` / `parse_body_lenient`, wrapped in
+    // `BODY_READ_TIMEOUT`). An unauthenticated request with an over-cap
+    // body therefore answers 401 without the server ever reading the
+    // body, the way Bun authenticates first and then reads against the
+    // route's cap. The contribution entry points are the exception, and
+    // Bun's too: their region gate needs the body before auth
+    // (`refuse_storefront` runs before authentication, so a refused
+    // request touches nothing), so they read at most the 64 KiB route cap
+    // before authenticating. Sign-in, Apple notifications, and auth events
+    // likewise read first — the body carries the credential, or the signed
+    // payload, and there is no earlier auth to run. Routes that never read
+    // the body (GETs, no-body routes) simply drop the unread stream.
     let request = Request {
         method: parts.method,
         path,
         query: parts.uri.query().unwrap_or("").to_string(),
         headers: parts.headers,
         peer,
-        body,
+        body: Some(body),
         params: HashMap::new(),
     };
     // A handler panic answers 500 instead of resetting the connection:
@@ -966,27 +1072,18 @@ mod tests {
     }
 
     #[test]
-    fn read_json_body_enforces_the_cap_and_the_object_shape() {
-        let body = |bytes: &[u8]| Request {
-            method: Method::POST,
-            path: "/api/sources".to_string(),
-            query: String::new(),
-            headers: HeaderMap::new(),
-            peer: None,
-            body: Bytes::copy_from_slice(bytes),
-            params: HashMap::new(),
-        };
-        let ok = read_json_body(&body(br#"{"a":1}"#), 65_536).unwrap();
+    fn parse_json_body_enforces_the_cap_and_the_object_shape() {
+        let ok = parse_json_body(br#"{"a":1}"#, 65_536).unwrap();
         assert_eq!(ok, json!({ "a": 1 }));
-        let err = read_json_body(&body(b"[1, 2]"), 65_536).unwrap_err();
+        let err = parse_json_body(b"[1, 2]", 65_536).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError);
         assert_eq!(err.message, "body must be a JSON object");
-        let err = read_json_body(&body(b"not json"), 65_536).unwrap_err();
+        let err = parse_json_body(b"not json", 65_536).unwrap_err();
         assert_eq!(err.message, "body must be a JSON object");
-        let err = read_json_body(&body(b""), 65_536).unwrap_err();
+        let err = parse_json_body(b"", 65_536).unwrap_err();
         assert_eq!(err.message, "body must be a JSON object");
         let big = vec![b'x'; 65_537];
-        let err = read_json_body(&body(&big), 65_536).unwrap_err();
+        let err = parse_json_body(&big, 65_536).unwrap_err();
         assert_eq!(err.message, "The request body exceeds 65536 bytes");
         assert_eq!(err.details, json!({ "maxBytes": 65_536 }));
     }
@@ -1002,7 +1099,7 @@ mod tests {
             query: String::new(),
             headers: HeaderMap::new(),
             peer: None,
-            body: Bytes::new(),
+            body: None,
             params: HashMap::new(),
         };
         let healthz = dispatch(Arc::clone(&state), request(Method::GET, "/healthz")).await;

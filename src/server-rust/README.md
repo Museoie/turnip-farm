@@ -32,7 +32,7 @@ pub struct AppState {
     pub pool: DbPool,                 // deadpool-postgres pool; no migrations
     pub http_client: reqwest::Client, // rustls, system proxy (HTTPS_PROXY)
     pub limits: RateLimits,           // the four token buckets
-    pub jwks_cache: RwLock<JwksCache>, // Apple identity-token JWKS, merged by kid
+    pub jwks_cache: RwLock<JwksCache>, // Apple identity-token JWKS, replaced wholesale on refetch
     pub notification_jwks_cache: RwLock<JwksCache>, // Apple notification JWKS (separate)
     pub admin_authenticator: Arc<dyn AdminAuthenticator>, // admin-session lookup
 }
@@ -48,11 +48,13 @@ pub struct AppState {
   `HTTPS_PROXY` (the conformance harness points it at a CONNECT proxy for
   Apple/R2/the auth service), and with the system roots, so it trusts the
   harness CA through `SSL_CERT_FILE`.
-- `jwks_cache` holds the Apple identity-token JWKS (fetched on first use,
-  merged by `kid`, so the admin auth service's keys survive an Apple
-  refresh). Apple server-to-server notifications use the separate
+- `jwks_cache` holds the Apple identity-token JWKS only (fetched on
+  first use; a refetch replaces the key set wholesale, never merging by
+  `kid`). Apple server-to-server notifications use the separate
   `notification_jwks_cache` — one cache per verifier, as Bun creates one
-  `createRemoteJWKSet` per verifier.
+  `createRemoteJWKSet` per verifier. The admin auth service never uses
+  this cache: its JWKS lives in its own per-process registry in
+  `auth/auth_client.rs`.
 - `admin_authenticator` is the admin-session lookup the `/api/admin/*`
   routes use (`AuthAdminAuthenticator`, which delegates to
   `require_admin_session` in `auth::admin`).
@@ -178,12 +180,18 @@ All behaviour-preserving: the answers are the same, the shape differs.
   reqwest sets it from the sized body, so the wire bytes are identical.
   `BlobUpload` has no `size` field — the body is a `Vec<u8>`, so
   `size == body.len()` by construction. `canonicalize_staged` is batch,
-  not streaming: the caller already caps the staged download at 64 MiB,
-  so the batch form has the same memory bound. Clock injection is a
+  not streaming, but the resampled frame count is bounded before
+  allocating: an input whose canonical plain bytes would exceed 64 MiB
+  is rejected while the encoded bytes are still small. Known exception,
+  recorded in `docs/BACKEND_DESIGN.md` item 30: a 200,000-frame ingest
+  holds about 350 MiB (Bun: 126.7 MiB) because the staged blob is
+  buffered several times; fixing that needs a streaming ingest rewrite.
+  Clock injection is a
   `fn() -> DateTime<Utc>` (`with_clock`); production uses `Utc::now`.
-- **Auth:** the JWKS cache is shared between Apple and the admin auth
-  service and merges by `kid`, so the auth service's keys survive an
-  Apple refresh; a fetch failure on a fresh process is 500, a refetch
+- **Auth:** the JWKS cache is Apple identity-token only and a refetch
+  replaces the key set wholesale (never merging by `kid`); the admin
+  auth service keeps its own JWKS in its per-process registry and never
+  uses this cache. A fetch failure on a fresh process is 500, a refetch
   that still doesn't know the `kid` is 401. The Apple client secret is
   minted per call (ES256, `exp` = `iat` + 300 s). Error mapping follows
   `src/auth/apple.ts`: exchange `invalid_grant` → 401, other 4xx → 500,
@@ -192,8 +200,9 @@ All behaviour-preserving: the answers are the same, the shape differs.
   deletion runs revoke-then-delete in order; revoke 503 aborts with
   nothing deleted.
 - **Contrib:** blob verification holds the slot across the whole fetch
-  (`get_stream` + collect + SHA-256), so the 11th concurrent submission
-  still answers 429. Export reads the page into `Vec<Value>` (bounded
+  and hash, hashing chunk-by-chunk as the stream arrives (a
+  `StreamExt::next()` loop feeding `Sha256`), never holding the blob
+  whole, so the 11th concurrent submission still answers 429. Export reads the page into `Vec<Value>` (bounded
   by the 10,000-row page limit) before serializing, and answers
   `Content-Type: application/json;charset=utf-8`. The `since` cursor
   decode accepts padded base64url too. Report `reason` trimming uses

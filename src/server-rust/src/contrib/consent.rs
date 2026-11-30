@@ -36,8 +36,8 @@ pub async fn require_consent(state: &AppState, user_id: &str) -> Result<(), Resp
 
 // POST /api/consent {"disclosure_version": int, "age_confirmed": true,
 // "storefront_country": alpha-3} → 204.
-pub async fn handle_post_consent(state: Arc<AppState>, req: Request) -> Response<Body> {
-    let body = match parse_body_lenient(&req, MAX_JSON_BODY_BYTES) {
+pub async fn handle_post_consent(state: Arc<AppState>, mut req: Request) -> Response<Body> {
+    let body = match parse_body_lenient(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };

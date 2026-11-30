@@ -205,7 +205,7 @@ fn read_candidate_name(value: &Value) -> Option<String> {
 }
 
 // POST /api/labels/candidates {"names": [string]} → 202.
-pub async fn handle_post_label_candidates(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_post_label_candidates(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let user_id = match authenticate_client(&state, &req).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -214,7 +214,7 @@ pub async fn handle_post_label_candidates(state: Arc<AppState>, req: Request) ->
         return limited;
     }
 
-    let body = match parse_body_lenient(&req, MAX_JSON_BODY_BYTES) {
+    let body = match parse_body_lenient(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
@@ -279,7 +279,7 @@ pub async fn handle_post_label_candidates(state: Arc<AppState>, req: Request) ->
 }
 
 // POST /api/labels/synonyms {"synonyms": [{"name": string, "same_as": string}]} → 202.
-pub async fn handle_post_label_synonyms(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_post_label_synonyms(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let user_id = match authenticate_client(&state, &req).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -288,7 +288,7 @@ pub async fn handle_post_label_synonyms(state: Arc<AppState>, req: Request) -> R
         return limited;
     }
 
-    let body = match parse_body_lenient(&req, MAX_JSON_BODY_BYTES) {
+    let body = match parse_body_lenient(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };

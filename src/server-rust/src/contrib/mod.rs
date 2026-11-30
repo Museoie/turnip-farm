@@ -31,7 +31,7 @@ use crate::db::DbPool;
 use crate::errors::{empty, error_response_details, json_response, ApiError, Body, ErrorCode};
 use crate::ingest::R2BlobStore;
 use crate::r2::{R2Client, R2Config};
-use crate::server::{AppState, Request};
+use crate::server::{AppState, BodyError, Request};
 
 pub mod clips;
 pub mod consent;
@@ -85,18 +85,25 @@ pub fn pool(state: &AppState) -> &DbPool {
     &state.pool
 }
 
-/// Parses a JSON object body of at most `max_bytes`, the way
+/// Reads and parses a JSON object body of at most `max_bytes`, the way
 /// `readJsonObject` in `src/contrib/validate.ts` does — except that a
-/// body that is not a JSON object is `Ok(None)` here, not an error: the
-/// contribution entry points read the body before authentication (consent,
-/// sources) or map a null body to their own validation error (clips,
-/// labels), so only the over-cap case is an `Err` (422 with
-/// `details.maxBytes`).
-pub fn parse_body_lenient(req: &Request, max_bytes: usize) -> Result<Option<Value>, ApiError> {
-    if req.body.len() > max_bytes {
-        return Err(ApiError::body_too_large(max_bytes));
-    }
-    match serde_json::from_slice::<Value>(&req.body) {
+/// body that is not a JSON object is `Ok(None)` here, not an error. The
+/// read happens at the handler's read point, after authentication —
+/// except on the contribution entry points (consent, sources), where the
+/// region gate needs the body before auth, so those two read at most the
+/// route cap first. The other callers (clips, labels) map a null body to
+/// their own validation error, so only the over-cap case is an `Err`
+/// (422 with `details.maxBytes`); a body that never arrives is the bare
+/// 408, and a body past the 1 MiB global cap is the bare 413.
+pub async fn parse_body_lenient(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<Option<Value>, BodyError> {
+    let bytes = req
+        .read_body(max_bytes)
+        .await
+        .map_err(|error| error.into_body_error(max_bytes))?;
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(Some(Value::Object(map))),
         _ => Ok(None),
     }

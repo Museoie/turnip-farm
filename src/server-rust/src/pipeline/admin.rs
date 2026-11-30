@@ -43,7 +43,7 @@ use crate::pipeline::{
     run_handler,
 };
 use crate::r2::{MAX_CANONICAL_BLOB_BYTES, R2Error};
-use crate::server::{AppState, Request, body_cap_for, read_json_body};
+use crate::server::{AppState, BodyError, Request, body_cap_for, read_json_body};
 use hyper::Response;
 
 /// Page size of `GET /api/admin/sources`; tests lower it to cross pages cheaply.
@@ -964,9 +964,10 @@ pub async fn handle_post_admin_merge(state: Arc<AppState>, request: Request) -> 
 
 async fn post_admin_merge(
     state: Arc<AppState>,
-    request: Request,
-) -> Result<Response<Body>, ApiError> {
-    let body = read_json_body(&request, body_cap_for(&request.method, &request.path))?;
+    mut request: Request,
+) -> Result<Response<Body>, BodyError> {
+    let cap = body_cap_for(&request.method, &request.path);
+    let body = read_json_body(&mut request, cap).await?;
     let names = read_merge_names(body.get("name"), body.get("same_as"));
     let Some((name, into)) = names else {
         // `same_as` when `name` alone is fine: it is the bad one, or the same name again.
@@ -983,7 +984,8 @@ async fn post_admin_merge(
             ErrorCode::ValidationError,
             "name and same_as must be two different names of 1 to 64 characters",
             serde_json::json!({ "field": field }),
-        ));
+        )
+        .into());
     };
     let outcome = merge_labels(&state.pool, &name, &into).await?;
     let body = match &outcome {

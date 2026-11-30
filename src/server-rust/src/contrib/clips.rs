@@ -178,7 +178,7 @@ struct SourceInfo {
 }
 
 // POST /api/clips — batch upsert clips + replace their label sets (§7.3).
-pub async fn handle_post_clips(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let user_id = match authenticate_client(&state, &req).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -190,7 +190,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, req: Request) -> Response<B
         return response;
     }
 
-    let body = match parse_body_lenient(&req, MAX_CLIPS_BODY_BYTES) {
+    let body = match parse_body_lenient(&mut req, MAX_CLIPS_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
@@ -489,7 +489,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, req: Request) -> Response<B
 }
 
 // POST /api/clips/:id/labels — replace one clip's label set (§7.3).
-pub async fn handle_post_clip_labels(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_post_clip_labels(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let user_id = match authenticate_client(&state, &req).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -507,7 +507,7 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, req: Request) -> Resp
         return not_found().into_response();
     }
 
-    let body = match parse_body_lenient(&req, MAX_JSON_BODY_BYTES) {
+    let body = match parse_body_lenient(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };

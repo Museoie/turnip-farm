@@ -24,7 +24,7 @@ use crate::pipeline::{
     run_handler,
 };
 use crate::r2::staging_key_for;
-use crate::server::{AppState, Request, body_cap_for, read_json_body};
+use crate::server::{body_cap_for, read_json_body, AppState, BodyError, Request};
 use hyper::Response;
 
 const MAX_SOURCE_IDS: usize = 10_000;
@@ -117,8 +117,9 @@ pub async fn handle_post_quarantine(state: Arc<AppState>, request: Request) -> R
     run_handler(post_quarantine(state, request)).await
 }
 
-async fn post_quarantine(state: Arc<AppState>, request: Request) -> Result<Response<Body>, ApiError> {
-    let body = read_json_body(&request, body_cap_for(&request.method, &request.path))?;
+async fn post_quarantine(state: Arc<AppState>, mut request: Request) -> Result<Response<Body>, BodyError> {
+    let cap = body_cap_for(&request.method, &request.path);
+    let body = read_json_body(&mut request, cap).await?;
     let input = read_quarantine_input(&body)?;
     // The JSON text, null included: Bun stores `${metricsJson}::text::jsonb`
     // (`src/quarantine.ts`), so null metrics is the jsonb value `null`

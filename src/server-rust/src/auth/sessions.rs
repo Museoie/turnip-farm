@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::auth::apple::{self, AppleError};
 use crate::auth::tokens::{encrypt_refresh_token, new_session_token, sha256_hex};
 use crate::errors::{empty, json_response, ApiError, Body, ErrorCode};
-use crate::server::{body_cap_for, AppState, Request};
+use crate::server::{body_cap_for, AppState, BodyError, BodyReadError, Request};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -74,18 +74,26 @@ struct SignInBody {
 }
 
 /// Why a sign-in body was rejected (small, so it can ride in a `Result`).
+/// `Timeout` is the bare 408 — the body never arrived — and `Internal` a
+/// stream failure; neither carries the validation error shape.
 enum SignInBodyError {
     Invalid,
     TooLarge(usize),
+    Timeout,
+    Internal,
 }
 
-fn read_sign_in_body(request: &Request) -> Result<SignInBody, SignInBodyError> {
+async fn read_sign_in_body(request: &mut Request) -> Result<SignInBody, SignInBodyError> {
     let cap = body_cap_for(&request.method, &request.path);
-    if request.body.len() > cap {
-        return Err(SignInBodyError::TooLarge(cap));
-    }
+    // The body is the credential material: there is no earlier auth to
+    // run, so this is the first step, capped at the route cap.
+    let bytes = request.read_body(cap).await.map_err(|error| match error {
+        BodyReadError::OverCap | BodyReadError::TooLarge => SignInBodyError::TooLarge(cap),
+        BodyReadError::Timeout => SignInBodyError::Timeout,
+        BodyReadError::Failed => SignInBodyError::Internal,
+    })?;
     let value: serde_json::Value =
-        serde_json::from_slice(&request.body).map_err(|_| SignInBodyError::Invalid)?;
+        serde_json::from_slice(&bytes).map_err(|_| SignInBodyError::Invalid)?;
     let object = value.as_object().ok_or(SignInBodyError::Invalid)?;
     let field = |name: &str| match object.get(name) {
         Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text.clone()),
@@ -118,13 +126,15 @@ fn apple_error_response(error: AppleError) -> Response<Body> {
 }
 
 /// POST /api/auth/apple (§7.3).
-pub async fn handle_sign_in(state: Arc<AppState>, request: Request) -> Response<Body> {
-    let body = match read_sign_in_body(&request) {
+pub async fn handle_sign_in(state: Arc<AppState>, mut request: Request) -> Response<Body> {
+    let body = match read_sign_in_body(&mut request).await {
         Ok(body) => body,
         Err(SignInBodyError::Invalid) => return sign_in_validation_error(),
         Err(SignInBodyError::TooLarge(cap)) => {
             return ApiError::body_too_large(cap).into_response();
         }
+        Err(SignInBodyError::Timeout) => return BodyError::Timeout.into_response(),
+        Err(SignInBodyError::Internal) => return ApiError::internal().into_response(),
     };
 
     // 1. The identity token, bound to this sign-in attempt by its nonce.
@@ -322,7 +332,6 @@ pub async fn authenticate_client(
 mod tests {
     use super::*;
     use crate::server::Request as ServerRequest;
-    use bytes::Bytes;
     use http::{HeaderMap, Method};
     use std::collections::HashMap;
 
@@ -340,7 +349,7 @@ mod tests {
             query: String::new(),
             headers,
             peer: None,
-            body: Bytes::new(),
+            body: None,
             params: HashMap::new(),
         }
     }

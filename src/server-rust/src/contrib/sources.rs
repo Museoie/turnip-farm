@@ -36,8 +36,8 @@ fn source_key_hash(req: &Request) -> Option<String> {
 }
 
 // POST /api/sources — register a source, get the blob upload URL (§7.3).
-pub async fn handle_register_source(state: Arc<AppState>, req: Request) -> Response<Body> {
-    let body = match parse_body_lenient(&req, MAX_JSON_BODY_BYTES) {
+pub async fn handle_register_source(state: Arc<AppState>, mut req: Request) -> Response<Body> {
+    let body = match parse_body_lenient(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };

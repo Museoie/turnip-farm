@@ -30,7 +30,7 @@ use crate::auth::auth_client::{AuthClient, AuthError};
 use crate::auth::tokens::{new_session_token, sha256_hex};
 use crate::db::DbPool;
 use crate::errors::{empty, json_response, ApiError, Body, ErrorCode};
-use crate::server::{AppState, Request};
+use crate::server::{AppState, BodyError, BodyReadError, Request};
 
 /// The role on the farm's service that opens the admin endpoints.
 pub const ADMIN_ROLE: &str = "admin";
@@ -450,15 +450,22 @@ pub async fn handle_admin_logout(state: Arc<AppState>, req: Request) -> Response
 /// disabled account or a lost role takes effect at once rather than at the
 /// next re-check. Delivery is at least once, and every handler here is
 /// idempotent.
-pub async fn handle_auth_events(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_auth_events(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let client = match AuthClient::for_state(&state) {
         Some(client) => client,
         None => return not_found().into_response(),
     };
-    if req.body.len() > MAX_EVENT_BYTES {
-        return ApiError::new(ErrorCode::ValidationError, "Event too large").into_response();
-    }
-    let body = match std::str::from_utf8(&req.body) {
+    // The body carries the signed event: there is no earlier auth to run,
+    // so this is the first step, capped at the event cap.
+    let bytes = match req.read_body(MAX_EVENT_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(BodyReadError::OverCap) | Err(BodyReadError::TooLarge) => {
+            return ApiError::new(ErrorCode::ValidationError, "Event too large").into_response();
+        }
+        Err(BodyReadError::Timeout) => return BodyError::Timeout.into_response(),
+        Err(BodyReadError::Failed) => return ApiError::internal().into_response(),
+    };
+    let body = match std::str::from_utf8(&bytes) {
         Ok(body) => body,
         Err(_) => {
             return ApiError::new(ErrorCode::ValidationError, "Invalid event").into_response();

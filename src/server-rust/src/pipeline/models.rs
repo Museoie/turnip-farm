@@ -26,7 +26,7 @@ use crate::pipeline::{
     authenticate_pipeline, build_vocabulary, checkout, db_error, is_video_id, js_len, js_trim,
     json_response_headers, r2_client, run_handler, TaxonomyRow,
 };
-use crate::server::{AppState, Request, body_cap_for, read_json_body};
+use crate::server::{body_cap_for, read_json_body, AppState, BodyError, Request};
 use hyper::Response;
 
 const MAX_VERSION_LEN: usize = 200;
@@ -211,8 +211,9 @@ pub async fn handle_post_models(state: Arc<AppState>, request: Request) -> Respo
     run_handler(post_models(state, request)).await
 }
 
-async fn post_models(state: Arc<AppState>, request: Request) -> Result<Response<Body>, ApiError> {
-    let body = read_json_body(&request, body_cap_for(&request.method, &request.path))?;
+async fn post_models(state: Arc<AppState>, mut request: Request) -> Result<Response<Body>, BodyError> {
+    let cap = body_cap_for(&request.method, &request.path);
+    let body = read_json_body(&mut request, cap).await?;
     let input = validate_publish_input(&body).map_err(invalid)?;
     let mut client = checkout(&state.pool).await?;
     let tx = client.transaction().await.map_err(db_error)?;
@@ -262,7 +263,8 @@ async fn post_models(state: Arc<AppState>, request: Request) -> Result<Response<
             ErrorCode::VersionExists,
             "version is already published; bump the version instead",
             serde_json::json!({}),
-        ));
+        )
+        .into());
     };
     let id: String = published.get("id");
     let promoted_at: String = published.get("promoted_at");
@@ -325,9 +327,10 @@ pub async fn handle_post_training_sources(
 
 async fn post_training_sources(
     state: Arc<AppState>,
-    request: Request,
-) -> Result<Response<Body>, ApiError> {
-    let body = read_json_body(&request, body_cap_for(&request.method, &request.path))?;
+    mut request: Request,
+) -> Result<Response<Body>, BodyError> {
+    let cap = body_cap_for(&request.method, &request.path);
+    let body = read_json_body(&mut request, cap).await?;
     let object = body.as_object().ok_or_else(|| invalid("body must be a JSON object"))?;
     let version = match object.get("version") {
         Some(serde_json::Value::String(version))
@@ -335,11 +338,11 @@ async fn post_training_sources(
         {
             version.clone()
         }
-        _ => return Err(invalid("version must be a non-empty string")),
+        _ => return Err(invalid("version must be a non-empty string").into()),
     };
     let sha256 = match object.get("sha256") {
         Some(serde_json::Value::String(sha)) if is_video_id(sha) => sha.clone(),
-        _ => return Err(invalid("sha256 must be a 64-char lowercase hex digest")),
+        _ => return Err(invalid("sha256 must be a 64-char lowercase hex digest").into()),
     };
     let ids = match object.get("training_source_ids") {
         Some(value) => read_source_ids(value).map_err(invalid)?,
@@ -347,7 +350,8 @@ async fn post_training_sources(
             return Err(invalid(format!(
                 "training_source_ids must be an array of at most {MAX_SOURCE_IDS_PER_REQUEST}; \
                  send the rest first with POST /api/models/training-sources"
-            )));
+            ))
+            .into());
         }
     };
     let client = checkout(&state.pool).await?;
@@ -359,7 +363,8 @@ async fn post_training_sources(
         return Err(ApiError::new(
             ErrorCode::VersionExists,
             "version is already published; bump the version instead",
-        ));
+        )
+        .into());
     }
     let staged = client
         .execute(

@@ -162,17 +162,20 @@ pub fn query_param(request: &Request, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-/// Runs a handler body that returns `Result<_, ApiError>`, converting a
-/// failure to its response — handlers never return an error. Route entries
-/// wrap their handler with this: `handler(|state, request| async move {
-/// run_handler(handle_x(state, request)).await })`.
-pub async fn run_handler<Fut>(future: Fut) -> Response<Body>
+/// Runs a handler body that returns `Result<_, E>`, converting a failure
+/// to its response — handlers never return an error. `E` is `ApiError` on
+/// most handlers and `BodyError` on the ones that read a JSON body (a bare
+/// 413 / 408 cannot be an `ApiError`); both convert into a response.
+/// Route entries wrap their handler with this: `handler(|state, request|
+/// async move { run_handler(handle_x(state, request)).await })`.
+pub async fn run_handler<Fut, E>(future: Fut) -> Response<Body>
 where
-    Fut: std::future::Future<Output = Result<Response<Body>, ApiError>>,
+    Fut: std::future::Future<Output = Result<Response<Body>, E>>,
+    E: Into<Response<Body>>,
 {
     match future.await {
         Ok(response) => response,
-        Err(error) => error.into_response(),
+        Err(error) => error.into(),
     }
 }
 

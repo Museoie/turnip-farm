@@ -22,7 +22,7 @@ use super::{authenticate_client, invalid, pool_client, take_user_rate_limit};
 const MAX_REASON_LEN: usize = 1000;
 
 /// POST /api/reports.
-pub async fn handle_post_report(state: Arc<AppState>, req: Request) -> Response<Body> {
+pub async fn handle_post_report(state: Arc<AppState>, mut req: Request) -> Response<Body> {
     let user_id = match authenticate_client(&state, &req).await {
         Ok(user_id) => user_id,
         Err(response) => return response,
@@ -30,7 +30,7 @@ pub async fn handle_post_report(state: Arc<AppState>, req: Request) -> Response<
     if let Some(limited) = take_user_rate_limit(&state, &user_id) {
         return limited;
     }
-    let body = match read_json_body(&req, MAX_JSON_BODY_BYTES) {
+    let body = match read_json_body(&mut req, MAX_JSON_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };

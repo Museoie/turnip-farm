@@ -74,7 +74,7 @@ mod tests {
             query: String::new(),
             headers,
             peer: None,
-            body: bytes::Bytes::new(),
+            body: None,
             params: HashMap::new(),
         }
     }

@@ -195,6 +195,12 @@ impl ApiError {
     }
 }
 
+impl From<ApiError> for Response<Body> {
+    fn from(error: ApiError) -> Self {
+        error.into_response()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
