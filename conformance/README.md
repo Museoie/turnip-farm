@@ -135,7 +135,10 @@ today's date — compute dates from `new Date()` with local-time methods.
   they trigger instead: the empty `GET /<bucket>?list-type=2&…&prefix=staging%2F`
   LISTs (how many ticks fire depends on wall-clock time) and consecutive
   duplicate GETs of the same staged blob (the poller re-attempts a blob
-  that failed ingest on every tick until the test deletes it). A LIST with
+  that failed ingest on every tick until the test deletes it, and Bun
+  reads a staged blob twice per ingest — once to canonicalize for the
+  digest, once for the PUT body — where the Rust worker reads it once).
+  A LIST with
   a different query, a blob the poller never attempts, and a re-ingest's
   second GET (separated from the first by its PUT + DELETE) are all still
   compared, so a broken poller is still caught.

@@ -188,8 +188,13 @@ All behaviour-preserving: the answers are the same, the shape differs.
   200,000-frame ingest still exceeds the 64 MiB budget (about 90–105
   MiB measured; Bun measures about 125–170 MiB there), because the
   staged bytes (27 MB) and the canonical gzip (27 MB) are both held
-  whole — see `docs/BACKEND_DESIGN.md` item 30. Clock injection is a
-  `fn() -> DateTime<Utc>` (`with_clock`); production uses `Utc::now`.
+  whole — see `docs/BACKEND_DESIGN.md` item 30. The worker reads the
+  staged object once per ingest (Bun reads it twice — once to
+  canonicalize for the digest, once for the PUT body), so the transcript
+  compare's collapse of consecutive duplicate staged GETs
+  (`conformance/compare.ts`) also absorbs that difference. Clock
+  injection is a `fn() -> DateTime<Utc>` (`with_clock`); production
+  uses `Utc::now`.
 - **Auth:** the JWKS cache is Apple identity-token only and a refetch
   replaces the key set wholesale (never merging by `kid`); the admin
   auth service keeps its own JWKS in its per-process registry and never

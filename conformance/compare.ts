@@ -188,9 +188,12 @@ export const compareTranscripts = (filter: string[] = []): { compared: number; p
         // tick until the test deletes it, so how many times it GETs a
         // poisoned blob depends on wall-clock time (one more tick on the
         // slower run = one more GET), not on a server difference. The first
-        // GET proves the poller attempted the blob. A re-ingest's second GET
-        // is NOT collapsed: the first ingest's PUT + DELETE sit between the
-        // two GETs, so they are not consecutive.
+        // GET proves the poller attempted the blob. It also absorbs Bun's
+        // double read of a staged blob (canonicalize for the digest, then
+        // again for the PUT body) where the Rust worker reads it once — the
+        // two GETs are consecutive, so the collapse folds them into one.
+        // A re-ingest's second GET is NOT collapsed: the first ingest's PUT
+        // + DELETE sit between the two GETs, so they are not consecutive.
         const list: UpstreamRecord[] = [];
         for (const r of listed) {
           const prev = list[list.length - 1];

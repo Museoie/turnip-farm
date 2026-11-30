@@ -367,12 +367,11 @@ fn read_exact_tracked(
 /// plain bytes into `total_plain` and failing once they pass
 /// `max_bytes` — the same "staged decompressed size exceeds
 /// {max_bytes} bytes" cap `gunzip_capped` enforces. Used when a
-/// resampled-bound failure is already known: the batch form gunzips the
-/// whole blob before it ever checks the resampled bound, so an
-/// over-cap expansion must report the gunzip failure, not the
-/// resampled one — and a corrupt stream must report invalid gzip.
-/// Only once the stream ends cleanly within the cap does the caller
-/// return its own error.
+/// resampled-bound failure is already known: an over-cap expansion must
+/// still report the gunzip failure, not the resampled one, so the error
+/// message stays stable for over-cap input — and a corrupt stream must
+/// report invalid gzip. Only once the stream ends cleanly within the cap
+/// does the caller return its own error.
 fn drain_to_eof(
     decoder: &mut MultiGzDecoder<&[u8]>,
     total_plain: &mut u64,
@@ -921,8 +920,8 @@ mod tests {
     fn canonicalize_staged_gunzip_cap_outranks_the_resampled_bound() {
         // 20 frames at 1 Hz: 4,104 plain bytes, but 191 canonical frames
         // (38,988 plain bytes). With a 100-byte cap both bounds trip —
-        // the batch form gunzips first, so the expansion error wins over
-        // the resampled one.
+        // the gunzip cap outranks the resampled bound, so the expansion
+        // error wins over the resampled one.
         let blob = make_blob(20, 1.0, |i, k| {
             if k == 0 {
                 (i as f32, 0.5, 0.9)
