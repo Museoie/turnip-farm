@@ -27,14 +27,17 @@ FROM rust:1.97.0-slim-trixie AS server-builder
 
 WORKDIR /app
 
-# cmake + a C compiler: the native dependencies build C code. `flate2`
-# with the `zlib-ng` backend pulls in `libz-ng-sys`, whose build script
-# drives cmake (`cmake::Config::new("src/zlib-ng")`); the other native
-# crates (aws-lc-sys, ring, libmimalloc-sys) likewise build C via cmake
-# or cc. The base image ships gcc/libc6-dev, but the stage installs them
-# explicitly so the build does not depend on the base image's contents.
+# cmake + C and C++ compilers + make: the native dependencies build C
+# and C++ code. `flate2` with the `zlib-ng` backend pulls in
+# `libz-ng-sys`, whose build script drives cmake
+# (`cmake::Config::new("src/zlib-ng")`); cmake needs a C++ compiler for
+# its compiler detection (`c++`) and a build program (`make` for the
+# "Unix Makefiles" generator), and the other native crates (aws-lc-sys,
+# ring, libmimalloc-sys) likewise build C via cmake or cc. The base
+# image ships gcc/libc6-dev, but the stage installs them explicitly so
+# the build does not depend on the base image's contents.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends cmake gcc libc6-dev \
+  && apt-get install -y --no-install-recommends cmake gcc g++ libc6-dev make \
   && rm -rf /var/lib/apt/lists/*
 
 # rust-toolchain.toml names the image's Rust version, and adds Clippy to it.
