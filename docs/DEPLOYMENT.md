@@ -11,9 +11,10 @@ $15–30/month, including a later cutover to managed Postgres by swapping
 
 There is also a Rust-server image (`Dockerfile.rust`): it builds the
 Rust server (`src/server-rust`) plus the client into the same `build/`
-layout as the Bun image. CI builds it but never pushes it, and CD does
-not deploy it — production runs the Bun image (`Dockerfile`) until a
-Rust cutover is decided.
+layout as the Bun image. CD publishes both images — the Bun image as
+`turnip-farm` and the Rust image as `turnip-farm-rust` — and production
+runs the Bun image until a Rust cutover is decided, then switches to
+the Rust image.
 
 ## 0. Before the first deployment — blockers
 
@@ -142,6 +143,35 @@ Rollback: keep the previous `build/` as `build.prev` before step 2
 (`cp -r build build.prev`). To roll back, restore it and restart; run
 `bun run db:rollback` only if the deploy migrated — migrations are
 written additive, so most rollbacks don't touch the database.
+
+### Maintainer scripts after cutover
+
+The Rust image does not ship `bun`, `src/` or `scripts/` — it holds
+only dbmate, the client, the migrations and the Rust binaries
+(`Dockerfile.rust`) — so `docker exec <container> bun run ...` stops
+working once production runs it. The Bun image keeps being published
+(CD pushes `turnip-farm` beside `turnip-farm-rust`), so run each script
+as a one-off `docker run` of it, with the deploy's env file and network:
+
+```sh
+docker run --rm --env-file /etc/turnip-farm/env --network <network> <docker-hub-user>/turnip-farm:latest bun run moderation:block <account_id>
+```
+
+`/etc/turnip-farm/env` is the runbook's env file (§2); `<network>` is
+the network the production container runs on — fill in the deploy's
+values. The one-off container needs the same database reachability as
+the production container, which is what the shared network gives it;
+`--rm` removes it when the script exits. A `:sha-<7>` tag pins the exact
+build instead of `latest` when that matters.
+
+This covers all eight scripts: `moderation:block`,
+`moderation:source-account`, `labels:candidates`, `labels:promote`,
+`labels:synonyms`, `labels:merge`, `sources:holdout` and
+`segments:purge-blobs`. Holdout and synonym merge also have admin-page
+equivalents, so they can be done without the container; blocking an
+account does not, so the `docker run` path is required for those. (The
+alternative — a Rust CLI for the scripts — was not built; the Rust
+moderation code exists but is not wired to any binary.)
 
 ## 6. Caddy
 
