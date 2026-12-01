@@ -31,7 +31,7 @@ pub struct AppState {
     pub config: Arc<Config>,          // validated env (config.rs)
     pub pool: DbPool,                 // deadpool-postgres pool; no migrations
     pub http_client: reqwest::Client, // rustls, system proxy (HTTPS_PROXY)
-    pub admin_http_client: reqwest::Client, // as http_client, never follows redirects
+    pub admin_http_client: reqwest::Client, // 30 s total deadline, never follows redirects
     pub limits: RateLimits,           // the four token buckets
     pub jwks_cache: RwLock<JwksCache>, // Apple identity-token JWKS, replaced wholesale on refetch
     pub notification_jwks_cache: RwLock<JwksCache>, // Apple notification JWKS (separate)
@@ -53,13 +53,21 @@ pub struct AppState {
   `HTTPS_PROXY` (the conformance harness points it at a CONNECT proxy for
   Apple/R2/the auth service), and with the system roots, so it trusts the
   harness CA through `SSL_CERT_FILE`. Outbound calls are bounded: 10 s to
-  connect, 30 s total per request (`HTTP_CONNECT_TIMEOUT` /
-  `HTTP_REQUEST_TIMEOUT` in `server.rs`; reqwest's timeout is a total
-  deadline, from connecting until the response body has finished).
-  Apple's calls carry a tighter per-request 10 s timeout (`APPLE_TIMEOUT`
-  in `auth/apple.rs`) that overrides the 30 s one.
-- `admin_http_client` is the admin auth-service client: the same timeouts
-  as `http_client`, but it never follows redirects — Bun sets
+  connect (`HTTP_CONNECT_TIMEOUT` in `server.rs`), and R2 downloads are
+  bounded by a 30 s idle-per-read timeout (`HTTP_READ_TIMEOUT`):
+  reqwest's `read_timeout` resets after each successful read, so a
+  stalled download times out but a slow-but-moving 64 MiB download is
+  not cut off. This client imposes no total deadline. R2 uploads do not
+  use it: `ReqwestTransport` routes PUTs to a separate client with no
+  `read_timeout` — which would cap every upload at 30 s, since it never
+  resets while the body is uploading — and a per-request total timeout
+  of 30 s plus 1 s per 256 KiB of content-length (`put_timeout_for` in
+  `r2/transport.rs`; a 64 MiB blob gets 286 s). Apple's calls carry a
+  tighter per-request 10 s timeout (`APPLE_TIMEOUT` in `auth/apple.rs`).
+- `admin_http_client` is the admin auth-service client: 10 s to connect
+  plus a 30 s total deadline (`HTTP_REQUEST_TIMEOUT` in `server.rs`) —
+  not the same timeouts as `http_client`, which bounds idle reads and
+  imposes no total deadline — and it never follows redirects — Bun sets
   `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx from the auth
   service is answered as-is instead of followed to wherever it points.
   Only the admin client differs; Apple and R2 keep reqwest's default

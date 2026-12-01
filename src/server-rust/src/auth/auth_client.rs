@@ -351,10 +351,11 @@ impl AuthClient {
         if let Some(client) = registry.get(&key) {
             return Some(Arc::clone(client));
         }
-        // The admin client: same timeouts as the shared client, but it
-        // never follows redirects (Bun sets `redirect: "manual"` in
-        // `src/auth/auth-client.ts`) — a 3xx from the auth service must
-        // be answered as-is, not followed.
+        // The admin client: a 30 s total deadline instead of the shared
+        // client's idle-per-read bound, and it never follows redirects
+        // (Bun sets `redirect: "manual"` in `src/auth/auth-client.ts`)
+        // — a 3xx from the auth service must be answered as-is, not
+        // followed.
         let client = Arc::new(AuthClient::new(options, state.admin_http_client.clone()));
         registry.insert(key, Arc::clone(&client));
         Some(client)

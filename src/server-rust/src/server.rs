@@ -925,19 +925,30 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// client uses this as its backstop: Apple's calls carry a tighter
 /// per-request 10 s timeout (`APPLE_TIMEOUT` in `auth/apple.rs`) and
 /// the auth service's a 5 s one (`TIMEOUT_MS` in
-/// `auth/auth_client.rs`), each overriding this one. R2 bounds idle
-/// reads instead (`HTTP_READ_TIMEOUT`).
+/// `auth/auth_client.rs`), each overriding this one. R2 downloads bound
+/// idle reads instead (`HTTP_READ_TIMEOUT`); R2 uploads use a
+/// content-length-scaled total timeout (`put_timeout_for` in
+/// `r2/transport.rs`).
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long an R2 read may stay idle: reqwest's `read_timeout` bounds
-/// each read and resets after a successful one, so a stalled read times
-/// out but a slow-but-moving 64 MiB transfer is not cut off.
+/// How long an R2 download may stay idle: reqwest's `read_timeout`
+/// bounds each read and resets after a successful one, so a stalled
+/// download times out but a slow-but-moving 64 MiB download is not cut
+/// off. Uploads do NOT use this: the read-timeout timer is created once
+/// per request and never resets while the body is uploading, so it would
+/// cap every upload at 30 s no matter how fast the bytes move. PUTs go
+/// through a separate client with a content-length-scaled total timeout
+/// instead (see `ReqwestTransport` in `r2/transport.rs`).
 pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The outbound HTTP client (Apple, R2): system proxy + system roots.
-/// R2 transfers up to 64 MiB, so the client bounds idle reads instead
-/// of imposing a total deadline (`HTTP_READ_TIMEOUT`); Apple's calls
-/// carry their own 10 s per-request timeout.
+/// The outbound HTTP client (Apple, R2 downloads): system proxy +
+/// system roots. R2 downloads up to 64 MiB, so the client bounds idle
+/// reads instead of imposing a total deadline (`HTTP_READ_TIMEOUT`);
+/// Apple's calls carry their own 10 s per-request timeout. R2 uploads
+/// do NOT use this client: `ReqwestTransport` routes PUTs to a separate
+/// client without `read_timeout`, with a per-request total timeout
+/// scaled to the content-length (`put_timeout_for` in
+/// `r2/transport.rs`).
 pub(crate) fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
@@ -946,10 +957,12 @@ pub(crate) fn build_http_client() -> reqwest::Client {
         .expect("the outbound HTTP client builds")
 }
 
-/// The admin auth-service client: the same timeouts as
-/// `build_http_client`, but it never follows redirects — Bun sets
-/// `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx from the
-/// auth service is answered as-is instead of followed to wherever it
+/// The admin auth-service client: a 10 s connect timeout plus a 30 s
+/// total deadline (`HTTP_REQUEST_TIMEOUT`) — NOT the same timeouts as
+/// `build_http_client`, which bounds idle reads (`HTTP_READ_TIMEOUT`)
+/// and imposes no total deadline. It also never follows redirects — Bun
+/// sets `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx from
+/// the auth service is answered as-is instead of followed to wherever it
 /// points. Only the admin client differs; Apple and R2 keep reqwest's
 /// default redirect policy.
 pub(crate) fn build_admin_http_client() -> reqwest::Client {

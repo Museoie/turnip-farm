@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::auth::account::delete_account_data;
 use crate::auth::apple::{self, AppleError};
+use crate::contrib::{internal, log_internal};
 use crate::errors::{empty, ApiError, Body, ErrorCode};
+use crate::pipeline::{checkout, db_error};
 use crate::server::{body_cap_for, AppState, Request};
 
 /// What a parsed notification event dispatches to.
@@ -103,8 +105,10 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
                     ApiError::new(ErrorCode::Unauthenticated, "Invalid notification signature")
                         .into_response()
                 }
-                AppleError::Unavailable => ApiError::internal().into_response(),
-                AppleError::Internal(_) => ApiError::internal().into_response(),
+                // A JWKS outage is the farm's fault (500): log it the
+                // way the other 500s are, so a silent outage behind a
+                // notification is debuggable.
+                error => internal(error).into_response(),
             };
         }
     };
@@ -115,15 +119,16 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
     let Some((event_type, sub)) = parse_event(events) else {
         return ok_200(); // Unknown type: no-op.
     };
-    let known = match state.pool.get().await {
-        Ok(client) => match client
-            .query_opt("SELECT id FROM users WHERE id = $1", &[&sub])
-            .await
-        {
-            Ok(row) => row.is_some(),
-            Err(_) => return ApiError::internal().into_response(),
-        },
-        Err(_) => return ApiError::internal().into_response(),
+    let client = match checkout(&state.pool).await {
+        Ok(client) => client,
+        Err(error) => return error.into_response(),
+    };
+    let known = match client
+        .query_opt("SELECT id FROM users WHERE id = $1", &[&sub])
+        .await
+    {
+        Ok(row) => row.is_some(),
+        Err(error) => return db_error(error).into_response(),
     };
     if !known {
         return ok_200(); // Unknown sub: no-op.
@@ -135,26 +140,24 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
             // has already invalidated the refresh token, so the stored
             // ciphertext is cleared. Contributions stay; the user can sign
             // in again, or delete the account.
-            let client = match state.pool.get().await {
+            let client = match checkout(&state.pool).await {
                 Ok(client) => client,
-                Err(_) => return ApiError::internal().into_response(),
+                Err(error) => return error.into_response(),
             };
-            if client
+            if let Err(error) = client
                 .execute("DELETE FROM sessions WHERE user_id = $1", &[&sub])
                 .await
-                .is_err()
             {
-                return ApiError::internal().into_response();
+                return db_error(error).into_response();
             }
-            if client
+            if let Err(error) = client
                 .execute(
                     "UPDATE users SET apple_refresh_token = NULL WHERE id = $1",
                     &[&sub],
                 )
                 .await
-                .is_err()
             {
-                return ApiError::internal().into_response();
+                return db_error(error).into_response();
             }
             ok_200()
         }
@@ -164,11 +167,18 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
             // 2 and 3.
             match delete_account_data(&state, &sub).await {
                 Ok(()) => ok_200(),
-                Err(_) => ApiError::new(
-                    ErrorCode::Internal,
-                    "Could not delete the account data; retry later",
-                )
-                .into_response(),
+                Err(error) => {
+                    // The retry-later message stays, but the failure is
+                    // logged the way the other 500s are: without the log
+                    // line a database or R2 outage behind a deletion is
+                    // undebuggable.
+                    log_internal(error);
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        "Could not delete the account data; retry later",
+                    )
+                    .into_response()
+                }
             }
         }
         NotificationAction::Ignored => ok_200(),
