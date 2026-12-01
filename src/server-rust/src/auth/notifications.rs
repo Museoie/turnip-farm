@@ -130,6 +130,12 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
         Ok(row) => row.is_some(),
         Err(error) => return db_error(error).into_response(),
     };
+    // Release the lookup checkout before the branches below: the
+    // consent-revoked branch checks out a second connection, and the
+    // account-deleted branch runs `delete_account_data`, which checks
+    // out its own connections and deletes R2 blobs — holding this one
+    // across either would hold two pooled connections at once.
+    drop(client);
     if !known {
         return ok_200(); // Unknown sub: no-op.
     }
@@ -168,10 +174,9 @@ pub async fn handle_apple_notifications(state: Arc<AppState>, mut request: Reque
             match delete_account_data(&state, &sub).await {
                 Ok(()) => ok_200(),
                 Err(error) => {
-                    // The retry-later message stays, but the failure is
-                    // logged the way the other 500s are: without the log
-                    // line a database or R2 outage behind a deletion is
-                    // undebuggable.
+                    // Log the failure the way the other 500s are logged:
+                    // without the log line a database or R2 outage behind
+                    // a deletion is undebuggable.
                     log_internal(error);
                     ApiError::new(
                         ErrorCode::Internal,

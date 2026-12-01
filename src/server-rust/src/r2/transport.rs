@@ -19,7 +19,7 @@ use crate::server::{HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT};
 
 /// Base allowance in the total timeout for an R2 PUT: the connect +
 /// response time a small upload needs. The per-byte allowance below is
-/// added on top, so a PUT with an empty body keeps the old 30 s bound.
+/// added on top, so a PUT with an empty body gets the 30 s base.
 pub const PUT_TIMEOUT_BASE: Duration = Duration::from_secs(30);
 
 /// Slowest sustained uplink an R2 PUT is budgeted for: 256 KiB/s. A
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn put_timeout_scales_with_content_length() {
-        // Empty body: the base alone, the same 30 s bound as before.
+        // Empty body: the base alone — an empty body gets the 30 s base.
         assert_eq!(put_timeout_for(0), StdDuration::from_secs(30));
         // Any non-empty body rounds up to one extra second.
         assert_eq!(put_timeout_for(1), StdDuration::from_secs(31));
@@ -301,8 +301,8 @@ mod tests {
     }
 
     /// How the fake server paces a request: either it reads the body
-    /// slowly (the upload takes seconds even on loopback), or it waits
-    /// before answering (the response headers are late).
+    /// slowly (the upload takes seconds even on loopback), or it delays
+    /// answering (the response headers are late).
     #[derive(Clone, Copy)]
     enum SlowMode {
         SlowUpload,
@@ -409,9 +409,9 @@ mod tests {
             start.elapsed()
         );
 
-        // The old shape: the PUT routed through the read-timeout
-        // client. The same slow upload fails long before the 2.4 s
-        // upload finishes — the 100 ms read timeout fires mid-body.
+        // The counter-case: the PUT routed through a read-timeout
+        // client. The same slow upload fails partway through the 2.4 s
+        // upload — the 100 ms read timeout fires mid-body.
         let transport = ReqwestTransport::with_put_client(
             short_read_timeout_client(),
             short_read_timeout_client(),
@@ -434,7 +434,7 @@ mod tests {
     /// A GET to a server that answers late must still time out under
     /// the download client's read timeout: the PUT exemption does not
     /// leak into downloads. The server answers after 2 s; the 100 ms
-    /// read timeout must fire well before that.
+    /// read timeout must fire first.
     #[tokio::test]
     async fn get_still_bound_by_read_timeout() {
         let port = serve_slow(SlowMode::SlowResponse, 1).await;
