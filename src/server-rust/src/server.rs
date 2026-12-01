@@ -124,11 +124,12 @@ pub struct AppState {
     /// it honours `HTTPS_PROXY` — the conformance harness points it at a
     /// CONNECT proxy for the fakes — and with the system roots, so it
     /// trusts the harness CA through `SSL_CERT_FILE`. Bounded by
-    /// `HTTP_CONNECT_TIMEOUT` / `HTTP_REQUEST_TIMEOUT` (see
+    /// `HTTP_CONNECT_TIMEOUT` / `HTTP_READ_TIMEOUT` (see
     /// `build_http_client`).
     pub http_client: reqwest::Client,
     /// Outbound HTTP client for the admin auth service only: the same
-    /// timeouts as `http_client`, but it never follows redirects — Bun
+    /// connect timeout as `http_client`, plus a 30 s total deadline
+    /// (`HTTP_REQUEST_TIMEOUT`), but it never follows redirects — Bun
     /// sets `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx
     /// from the auth service is answered as-is instead of followed to
     /// wherever it points. The Apple and R2 clients keep reqwest's
@@ -920,19 +921,27 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an outbound call may take in total, from connecting until
 /// the response body has finished (reqwest's `timeout` is a total
-/// deadline, not a per-read idle timeout). Apple's calls carry a
-/// tighter per-request 10 s timeout (`APPLE_TIMEOUT` in `auth/apple.rs`)
-/// that overrides this one; the R2 and auth-service calls use this.
+/// deadline, not a per-read idle timeout). Only the admin auth-service
+/// client uses this as its backstop: Apple's calls carry a tighter
+/// per-request 10 s timeout (`APPLE_TIMEOUT` in `auth/apple.rs`) and
+/// the auth service's a 5 s one (`TIMEOUT_MS` in
+/// `auth/auth_client.rs`), each overriding this one. R2 bounds idle
+/// reads instead (`HTTP_READ_TIMEOUT`).
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The outbound HTTP client (Apple, R2): system proxy + system roots,
-/// bounded by the timeouts above. Previously built with reqwest
-/// defaults (no timeout at all), so a hung upstream hung the caller
-/// forever.
+/// How long an R2 read may stay idle: reqwest's `read_timeout` bounds
+/// each read and resets after a successful one, so a stalled read times
+/// out but a slow-but-moving 64 MiB transfer is not cut off.
+pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The outbound HTTP client (Apple, R2): system proxy + system roots.
+/// R2 transfers up to 64 MiB, so the client bounds idle reads instead
+/// of imposing a total deadline (`HTTP_READ_TIMEOUT`); Apple's calls
+/// carry their own 10 s per-request timeout.
 pub(crate) fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_REQUEST_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
         .build()
         .expect("the outbound HTTP client builds")
 }

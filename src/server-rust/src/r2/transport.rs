@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::Stream;
 
 use crate::r2::R2Error;
-use crate::server::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT};
+use crate::server::{HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT};
 
 /// A chunked response body: each item is one chunk, or a transport error.
 pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, R2Error>> + Send>>;
@@ -110,7 +110,7 @@ pub trait HttpTransport: Send + Sync {
 ///
 /// The client is built with reqwest defaults (rustls + system proxy, so
 /// `HTTPS_PROXY` — which the conformance harness uses to route R2 hosts
-/// to the fakes — is honoured), plus the connect/request timeouts in
+/// to the fakes — is honoured), plus the connect/read timeouts in
 /// `server.rs`. Pass a custom client via `ReqwestTransport::new` when the
 /// caller must configure TLS (e.g. the harness's throwaway CA).
 pub struct ReqwestTransport {
@@ -122,14 +122,14 @@ impl ReqwestTransport {
         Self { client }
     }
 
-    /// A default client: the same timeouts as the server's outbound
-    /// client (`HTTP_CONNECT_TIMEOUT` / `HTTP_REQUEST_TIMEOUT` in
-    /// `server.rs`) — previously reqwest defaults, i.e. no timeout at
-    /// all, so a hung R2 hung the caller forever.
+    /// A default client for R2: the server's connect timeout plus a
+    /// 30 s idle-per-read bound (`HTTP_READ_TIMEOUT` in `server.rs`),
+    /// so a stalled R2 read times out without cutting off a
+    /// slow-but-moving 64 MiB transfer.
     pub fn default_client() -> reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .timeout(HTTP_REQUEST_TIMEOUT)
+            .read_timeout(HTTP_READ_TIMEOUT)
             .build()
             .expect("reqwest default client builds")
     }

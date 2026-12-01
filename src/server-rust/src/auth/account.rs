@@ -20,6 +20,7 @@ use hyper::Response;
 use crate::auth::apple::{self, AppleError};
 use crate::auth::sessions::authenticate_client;
 use crate::auth::tokens::{candidate_account_hash, decrypt_refresh_token, derive_candidate_key};
+use crate::contrib::{internal, log_internal};
 use crate::errors::{empty, ApiError, Body, ErrorCode};
 use crate::r2::client::R2Client;
 use crate::r2::{staging_key_for, R2Config};
@@ -63,7 +64,7 @@ pub async fn handle_delete_account(state: Arc<AppState>, request: Request) -> Re
             "Could not delete the stored blobs; retry later",
         )
         .into_response(),
-        Err(_) => ApiError::internal().into_response(),
+        Err(error) => internal(error).into_response(),
     }
 }
 
@@ -113,7 +114,13 @@ pub async fn delete_account(state: &AppState, user_id: &str) -> anyhow::Result<A
 
     match delete_account_data(state, user_id).await {
         Ok(()) => Ok(AccountDeletion::Deleted),
-        Err(_) => Ok(AccountDeletion::BlobDeleteFailed),
+        // The retry-later message stays, but the failure is logged the
+        // way the other 500s are: without the log line a database or R2
+        // outage behind a deletion is undebuggable.
+        Err(error) => {
+            log_internal(error);
+            Ok(AccountDeletion::BlobDeleteFailed)
+        }
     }
 }
 

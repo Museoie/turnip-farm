@@ -15,7 +15,9 @@ use serde_json::json;
 
 use crate::auth::apple::{self, AppleError};
 use crate::auth::tokens::{encrypt_refresh_token, new_session_token, sha256_hex};
+use crate::contrib::internal;
 use crate::errors::{empty, json_response, ApiError, Body, ErrorCode};
+use crate::pipeline::{checkout, db_error};
 use crate::server::{body_cap_for, AppState, BodyError, BodyReadError, Request};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -121,7 +123,7 @@ fn apple_error_response(error: AppleError) -> Response<Body> {
             "Sign in with Apple is unavailable; retry later",
         )
         .into_response(),
-        AppleError::Internal(_) => ApiError::internal().into_response(),
+        AppleError::Internal(message) => internal(message).into_response(),
     }
 }
 
@@ -134,7 +136,9 @@ pub async fn handle_sign_in(state: Arc<AppState>, mut request: Request) -> Respo
             return ApiError::body_too_large(cap).into_response();
         }
         Err(SignInBodyError::Timeout) => return BodyError::Timeout.into_response(),
-        Err(SignInBodyError::Internal) => return ApiError::internal().into_response(),
+        Err(SignInBodyError::Internal) => {
+            return internal("sign-in body stream failed").into_response();
+        }
     };
 
     // 1. The identity token, bound to this sign-in attempt by its nonce.
@@ -168,13 +172,13 @@ pub async fn handle_sign_in(state: Arc<AppState>, mut request: Request) -> Respo
         &exchanged_tokens.refresh_token,
     ) {
         Ok(sealed) => sealed,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return internal(error).into_response(),
     };
     let session_token = new_session_token();
     let token_hash = sha256_hex(&session_token);
     let expires_at = match create_session(&state, &user_id, sealed, &token_hash).await {
         Ok(expires_at) => expires_at,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return internal(error).into_response(),
     };
     json_response(
         StatusCode::OK,
@@ -223,7 +227,7 @@ pub async fn handle_sign_out(state: Arc<AppState>, request: Request) -> Response
     let Some(token) = bearer_token(&request) else {
         return no_content();
     };
-    match state.pool.get().await {
+    match checkout(&state.pool).await {
         Ok(client) => match client
             .execute(
                 "DELETE FROM sessions WHERE token_hash = $1",
@@ -232,9 +236,9 @@ pub async fn handle_sign_out(state: Arc<AppState>, request: Request) -> Response
             .await
         {
             Ok(_) => no_content(),
-            Err(_) => ApiError::internal().into_response(),
+            Err(error) => db_error(error).into_response(),
         },
-        Err(_) => ApiError::internal().into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -266,11 +270,9 @@ pub async fn authenticate_client(
     let Some(token) = bearer_token(request) else {
         return Err(unauthenticated("Missing session token"));
     };
-    let client = state
-        .pool
-        .get()
+    let client = checkout(&state.pool)
         .await
-        .map_err(|_| ApiError::internal().into_response())?;
+        .map_err(|error| error.into_response())?;
     let row = client
         .query_opt(
             "SELECT s.id::text, s.user_id, s.last_used_at, u.is_blocked, u.last_active_at
@@ -280,7 +282,7 @@ pub async fn authenticate_client(
             &[&sha256_hex(&token)],
         )
         .await
-        .map_err(|_| ApiError::internal().into_response())?;
+        .map_err(|error| db_error(error).into_response())?;
     let Some(row) = row else {
         return Err(unauthenticated("Invalid or expired session"));
     };

@@ -210,22 +210,22 @@ async fn ingest(
     let Some((staged_bytes, staged_checksum)) = staged else {
         return Ok(IngestResult::NothingStaged);
     };
-    // Hash the staged bytes as they are canonicalized, and hash the
-    // canonical bytes as they are produced — the staged object is never
-    // held twice (the canonical bytes are the PUT body, bounded by the
-    // canonical cap below).
-    let staged_digest_b64 = BASE64_STANDARD.encode(Sha256::digest(&staged_bytes));
+    // Both digests are computed inside the blocking closure below,
+    // alongside canonicalization: hashing up to 64 MiB on the async
+    // runtime would block every request. The staged object is never
+    // held twice — the canonical bytes are the PUT body, bounded by
+    // the canonical cap below.
     // `canonicalize_staged` is pure CPU work (gunzip + resample + deflate
     // over up to 64 MiB): run it on the blocking pool, not the async
     // runtime. The production container has half a CPU, so the runtime
     // has a single worker — a synchronous canonicalize would block every
-    // request for the whole ingest. The output bytes are unchanged (the
-    // Bun-fixture tests pin them), and the streaming behaviour from
-    // #98 is untouched: one 204-byte frame at a time, fresh
-    // deflate_sync_flush per 64 KiB block. A panic in the blocking task
-    // is a per-source ingest failure, not a dead poller (see `poll_tick`).
-    let canonical = tokio::task::spawn_blocking(move || {
-        canonicalize_staged(&staged_bytes, MAX_CANONICAL_BLOB_BYTES)
+    // request for the whole ingest. A panic in the blocking task is a
+    // per-source ingest failure, not a dead poller (see `poll_tick`).
+    let (canonical, staged_digest_b64, sha256_bytes) = tokio::task::spawn_blocking(move || {
+        let staged_digest_b64 = BASE64_STANDARD.encode(Sha256::digest(&staged_bytes));
+        let canonical = canonicalize_staged(&staged_bytes, MAX_CANONICAL_BLOB_BYTES)?;
+        let sha256_bytes: [u8; 32] = Sha256::digest(&canonical).into();
+        Ok::<_, Tkp1Error>((canonical, staged_digest_b64, sha256_bytes))
     })
     .await
     .map_err(|error| {
@@ -251,7 +251,6 @@ async fn ingest(
             .into());
         }
     }
-    let sha256_bytes: [u8; 32] = Sha256::digest(&canonical).into();
     let sha256_hex = hex::encode(sha256_bytes);
 
     // PUT the canonical bytes produced above, declaring that size and

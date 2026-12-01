@@ -139,11 +139,10 @@ jobs:
       - name: Rust unit tests
         if: hashFiles('Cargo.toml') != ''
         run: |
-          # The database-backed tests (db.rs pool checkout, clips.rs #97
+          # The database-backed tests (db.rs pool checkout, clips.rs
           # lock test, worker.rs ingest test) run against the Postgres
           # service above and skip silently without one; fail loudly if
-          # any of them skipped, so a missing database can never go green
-          # again.
+          # any of them skipped, so a missing database is caught here.
           set -o pipefail
           cargo test -- --nocapture 2>&1 | tee /tmp/cargo-test.log
           if grep -q "skipping " /tmp/cargo-test.log; then
