@@ -179,7 +179,10 @@ async fn verify_apple_jwt(
     let claims = decode::<Value>(token, &key, &validation)
         .map_err(|_| AppleError::InvalidToken)?
         .claims;
-    // `jose` also rejects an `iat` in the future (beyond the leeway).
+    // `jose` checks a future `iat` only when `maxTokenAge` is passed, and
+    // `src/auth/apple.ts` doesn't pass it, so Bun accepts one. This server
+    // still rejects an `iat` more than the tolerance in the future; that
+    // stricter check is intentional and stays.
     if let Some(Value::Number(iat)) = claims.get("iat") {
         if let Some(iat) = iat.as_u64() {
             if iat > now_secs().saturating_add(CLOCK_TOLERANCE_SECONDS) {

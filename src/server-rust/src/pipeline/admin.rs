@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use deadpool_postgres::GenericClient;
 
+use crate::contrib::{internal, log_internal};
 use crate::db::DbPool;
 use crate::errors::{ApiError, Body, ErrorCode};
 use crate::pipeline::{
@@ -194,7 +195,7 @@ impl AdminAuthenticator for DbAdminAuthenticator {
                 .await
             {
                 Ok(row) => row,
-                Err(_) => return Err(ApiError::internal().into_response()),
+                Err(error) => return Err(db_error(error).into_response()),
             };
             let Some(row) = row else {
                 return Err(Self::unauthenticated());
@@ -407,7 +408,7 @@ async fn list_admin_sources(
     for row in page {
         let clips_json: String = row.get("clips_json");
         let clips: Vec<AdminClip> =
-            serde_json::from_str(&clips_json).map_err(|_| ApiError::internal())?;
+            serde_json::from_str(&clips_json).map_err(internal)?;
         let sample_rate: f32 = row.get("sample_rate");
         sources.push(AdminSource {
             id: row.get("id"),
@@ -550,7 +551,7 @@ async fn get_admin_source_pose(
                 format!("The pose blob exceeds {MAX_CANONICAL_BLOB_BYTES} bytes"),
             ));
         }
-        Err(_) => return Err(ApiError::internal()),
+        Err(error) => return Err(internal(error)),
     };
     let Some(mut stream) = stream else {
         return Err(ApiError::new(
@@ -565,7 +566,11 @@ async fn get_admin_source_pose(
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(chunk) => bytes.extend_from_slice(&chunk),
-            Err(_) => {
+            Err(error) => {
+                // No 500 here — the body ends early and the connection
+                // aborts — but the failure is still logged, or a storage
+                // outage behind a truncated download is undebuggable.
+                log_internal(error);
                 truncated = true;
                 break;
             }
@@ -885,7 +890,7 @@ pub async fn merge_labels(
     // Postgres: pg_typeof(max(taxonomy_version) + 1) is integer).
     let version: Option<i32> = version_row.get("version");
     let Some(version) = version else {
-        return Err(ApiError::internal());
+        return Err(internal("label_taxonomy is empty"));
     };
     for raw in &moved {
         tx.execute(

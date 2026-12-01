@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 
 use crate::errors::{ApiError, Body, ErrorCode};
+use crate::pipeline::db_error;
 use crate::server::{AppState, Request, MAX_JSON_BODY_BYTES};
 use hyper::Response;
 
@@ -61,7 +62,7 @@ pub async fn vocabulary(state: &AppState) -> Result<HashSet<String>, ApiError> {
             &[],
         )
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     Ok(rows
         .iter()
         .map(|r| normalize_name(&r.get::<_, String>("name")))
@@ -118,7 +119,7 @@ async fn current_mappings(state: &AppState) -> Result<Vec<Mapping>, ApiError> {
             &[],
         )
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     Ok(mappings_from_rows(rows))
 }
 
@@ -263,16 +264,15 @@ pub async fn handle_post_label_candidates(state: Arc<AppState>, mut req: Request
         Err(error) => return error.into_response(),
     };
     for name in &fresh {
-        if client
+        if let Err(error) = client
             .execute(
                 "INSERT INTO label_candidates (name, account_hash) VALUES ($1, $2) \
                  ON CONFLICT (lower(name), account_hash) DO NOTHING",
                 &[&name, &account_hash],
             )
             .await
-            .is_err()
         {
-            return ApiError::internal().into_response();
+            return db_error(error).into_response();
         }
     }
     empty_response(StatusCode::ACCEPTED)
@@ -355,16 +355,15 @@ pub async fn handle_post_label_synonyms(state: Arc<AppState>, mut req: Request) 
         if trick.is_some() && trick == resolve.get(&normalize_name(same_as)) {
             continue;
         }
-        if client
+        if let Err(error) = client
             .execute(
                 "INSERT INTO synonym_candidates (name, same_as, account_hash) VALUES ($1, $2, $3) \
                  ON CONFLICT (lower(name), lower(same_as), account_hash) DO NOTHING",
                 &[&name, &same_as, &account_hash],
             )
             .await
-            .is_err()
         {
-            return ApiError::internal().into_response();
+            return db_error(error).into_response();
         }
     }
     empty_response(StatusCode::ACCEPTED)
@@ -611,14 +610,14 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
     };
     let tx = match client.transaction().await {
         Ok(tx) => tx,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     // The cursor's clip_id is a validated UUID v4 (or the all-zero
     // default, which parses); the Uuid value is what tokio-postgres
     // binds to a uuid parameter.
     let cursor_uuid =
         uuid::Uuid::parse_str(&cursor.clip_id).expect("the export cursor holds a UUID");
-    if tx
+    if let Err(error) = tx
         .execute(
             DECLARE_ROW_CURSOR,
             &[
@@ -629,9 +628,8 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
             ],
         )
         .await
-        .is_err()
     {
-        return ApiError::internal().into_response();
+        return db_error(error).into_response();
     }
     let mut rows: Vec<Value> = Vec::new();
     let mut last: Option<(String, String, String)> = None;
@@ -641,7 +639,7 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
             .await;
         let fetched = match fetched {
             Ok(rows) => rows,
-            Err(_) => return ApiError::internal().into_response(),
+            Err(error) => return db_error(error).into_response(),
         };
         if fetched.is_empty() {
             break;
@@ -669,11 +667,11 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
             }));
         }
     }
-    if tx.execute("CLOSE export_rows", &[]).await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.execute("CLOSE export_rows", &[]).await {
+        return db_error(error).into_response();
     }
-    if tx.commit().await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.commit().await {
+        return db_error(error).into_response();
     }
     drop(_heavy);
     // Release the transaction's checkout before the taxonomy and
@@ -704,7 +702,7 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
                 })
             })
             .collect::<Vec<_>>(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
 
     // Distinct contributing accounts per canonical trick (§1.2.27), for
@@ -721,7 +719,7 @@ async fn export_page(state: &AppState, cursor: Cursor) -> Response<Body> {
                 })
             })
             .collect::<Vec<_>>(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
 
     let next_cursor =

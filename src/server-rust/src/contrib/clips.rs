@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::Transaction;
 
 use crate::errors::{ApiError, Body, ErrorCode};
+use crate::pipeline::db_error;
 use crate::r2::{R2Error, MAX_CANONICAL_BLOB_BYTES};
 use crate::server::{AppState, Request, MAX_CLIPS_BODY_BYTES, MAX_JSON_BODY_BYTES};
 use hyper::Response;
@@ -36,8 +37,9 @@ use super::validate::{
     provenance_problem, read_labels, read_provenance, Label, Provenance,
 };
 use super::{
-    authenticate_client, invalid, json_ok, not_found, parse_body_lenient, pool_client, r2_client,
-    sha256_hex, take_blob_verification_slot, take_user_rate_limit, BLOB_VERIFICATION_RETRY_AFTER_S,
+    authenticate_client, internal, invalid, json_ok, not_found, parse_body_lenient, pool_client,
+    r2_client, sha256_hex, take_blob_verification_slot, take_user_rate_limit,
+    BLOB_VERIFICATION_RETRY_AFTER_S,
 };
 
 fn rate_limited_slots() -> Response<Body> {
@@ -143,7 +145,7 @@ async fn replace_label_set(
         .expect("clip ids are validated UUIDs before replace_label_set");
     tx.execute("DELETE FROM labels WHERE clip_id = $1::uuid", &[&clip_uuid])
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     for label in labels {
         tx.execute(
             "INSERT INTO labels (clip_id, trick_name, origin, taxonomy_version) \
@@ -151,7 +153,7 @@ async fn replace_label_set(
             &[&clip_uuid, &label.name, &label.origin, &taxonomy_version],
         )
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     }
     Ok(())
 }
@@ -167,7 +169,7 @@ async fn record_attribution(
         &[&source_id, &user_id],
     )
     .await
-    .map_err(|_| ApiError::internal())?;
+    .map_err(db_error)?;
     Ok(())
 }
 
@@ -245,7 +247,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
             let row = match row {
                 Ok(Some(row)) => row,
                 Ok(None) => return not_found().into_response(),
-                Err(_) => return ApiError::internal().into_response(),
+                Err(error) => return db_error(error).into_response(),
             };
             if row.get::<_, String>("source_key_hash") != sha256_hex(&clip.source_key) {
                 return not_found().into_response();
@@ -270,7 +272,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
             .await;
         let existing = match existing {
             Ok(existing) => existing,
-            Err(_) => return ApiError::internal().into_response(),
+            Err(error) => return db_error(error).into_response(),
         };
         if let Some(existing) = existing {
             if existing.get::<_, String>("source_id") != clip.source_id {
@@ -328,7 +330,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
                     )
                     .into_response();
                 }
-                Err(_) => return ApiError::internal().into_response(),
+                Err(error) => return internal(error).into_response(),
             };
             let Some(stream) = stream else {
                 return ApiError::with_details(
@@ -357,7 +359,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
                         )
                         .into_response();
                     }
-                    Some(Err(_)) => return ApiError::internal().into_response(),
+                    Some(Err(error)) => return internal(error).into_response(),
                 }
             }
             hex::encode(hasher.finalize())
@@ -382,7 +384,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
     };
     let tx = match client.transaction().await {
         Ok(tx) => tx,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     for clip in &inputs {
         let row = tx
@@ -393,7 +395,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
             .await;
         let row = match row {
             Ok(row) => row,
-            Err(_) => return ApiError::internal().into_response(),
+            Err(error) => return db_error(error).into_response(),
         };
         if row.is_none() {
             return not_found().into_response();
@@ -408,7 +410,7 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
             .await;
         let existing = match existing {
             Ok(existing) => existing,
-            Err(_) => return ApiError::internal().into_response(),
+            Err(error) => return db_error(error).into_response(),
         };
         if let Some(existing) = existing {
             if existing.get::<_, String>("source_id") != clip.source_id {
@@ -423,10 +425,10 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
         .await;
     let tax = match tax {
         Ok(row) => row,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     let Some(taxonomy_version) = tax.get::<_, Option<i32>>("v") else {
-        return ApiError::internal().into_response();
+        return internal("label_taxonomy is empty").into_response();
     };
     for clip in &inputs {
         let clip_uuid = uuid::Uuid::parse_str(&clip.clip_id)
@@ -458,8 +460,8 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
                 ],
             )
             .await;
-        if upsert.is_err() {
-            return ApiError::internal().into_response();
+        if let Err(error) = upsert {
+            return db_error(error).into_response();
         }
         // The upsert above holds the clip-row lock for this transaction,
         // so the DELETE + INSERT below cannot race another writer.
@@ -476,8 +478,8 @@ pub async fn handle_post_clips(state: Arc<AppState>, mut req: Request) -> Respon
             return error.into_response();
         }
     }
-    if tx.commit().await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.commit().await {
+        return db_error(error).into_response();
     }
     json_ok(json!({
         "clips": inputs.iter().map(|c| json!({
@@ -545,7 +547,7 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, mut req: Request) -> 
     };
     let tx = match client.transaction().await {
         Ok(tx) => tx,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     // Lock the clip row before the DELETE + INSERT below, so
     // concurrent replaces on one clip serialize instead of colliding on
@@ -562,7 +564,7 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, mut req: Request) -> 
     let clip = match clip {
         Ok(Some(row)) => row,
         Ok(None) => return not_found().into_response(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     // The labels answer to the provenance the clip was contributed with (§7.3).
     let provenance = Provenance {
@@ -578,10 +580,10 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, mut req: Request) -> 
         .await;
     let tax = match tax {
         Ok(row) => row,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     let Some(taxonomy_version) = tax.get::<_, Option<i32>>("v") else {
-        return ApiError::internal().into_response();
+        return internal("label_taxonomy is empty").into_response();
     };
     if let Err(error) = replace_label_set(&tx, &clip_id, &labels, taxonomy_version).await {
         return error.into_response();
@@ -590,8 +592,8 @@ pub async fn handle_post_clip_labels(state: Arc<AppState>, mut req: Request) -> 
     if let Err(error) = record_attribution(&tx, &source_id, &user_id).await {
         return error.into_response();
     }
-    if tx.commit().await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.commit().await {
+        return db_error(error).into_response();
     }
     json_ok(json!({
         "clip_id": clip_id,

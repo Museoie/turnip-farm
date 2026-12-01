@@ -37,13 +37,30 @@ pub type DbPool = Pool;
 /// is instant and this only bites when the pool is genuinely exhausted.
 pub const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long establishing a new Postgres connection may take (TCP
+/// connect): without this a blackholed Postgres hangs each checkout for
+/// the OS TCP timeout (minutes). The pool's wait timeout above only
+/// bounds waiting for a free connection, not opening one — and the
+/// startup retention run happens before the socket binds, so an
+/// unbounded connect would stall the whole boot.
+pub const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Applies the connect timeout to a parsed Postgres config, unless the
+/// `DATABASE_URL` already names one — an explicit value in the URL wins.
+fn apply_connect_timeout(pg_config: &mut tokio_postgres::Config) {
+    if pg_config.get_connect_timeout().is_none() {
+        pg_config.connect_timeout(PG_CONNECT_TIMEOUT);
+    }
+}
+
 /// Builds the pool from `DATABASE_URL`. Opens no connections: the first
 /// checkout does that, and a failure there is a per-request error, not a
 /// startup failure.
 pub fn create_pool(database_url: &str) -> anyhow::Result<DbPool> {
-    let pg_config: tokio_postgres::Config = database_url
+    let mut pg_config: tokio_postgres::Config = database_url
         .parse()
         .context("DATABASE_URL is not a valid Postgres connection string")?;
+    apply_connect_timeout(&mut pg_config);
     let manager_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
@@ -183,6 +200,31 @@ fn rustls_connect() -> anyhow::Result<RustlsConnect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_without_a_connect_timeout_gets_the_default_and_an_explicit_one_wins() {
+        let mut plain: tokio_postgres::Config =
+            "postgres://postgres:postgres@127.0.0.1:5432/postgres"
+                .parse()
+                .unwrap();
+        assert_eq!(plain.get_connect_timeout(), None);
+        apply_connect_timeout(&mut plain);
+        assert_eq!(plain.get_connect_timeout(), Some(&PG_CONNECT_TIMEOUT));
+
+        let mut explicit: tokio_postgres::Config =
+            "postgres://postgres:postgres@127.0.0.1:5432/postgres?connect_timeout=3"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            explicit.get_connect_timeout(),
+            Some(&Duration::from_secs(3))
+        );
+        apply_connect_timeout(&mut explicit);
+        assert_eq!(
+            explicit.get_connect_timeout(),
+            Some(&Duration::from_secs(3))
+        );
+    }
 
     #[test]
     fn sslmode_from_the_url_decides_the_connector() {

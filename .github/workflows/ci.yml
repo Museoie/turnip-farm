@@ -138,7 +138,17 @@ jobs:
 
       - name: Rust unit tests
         if: hashFiles('Cargo.toml') != ''
-        run: cargo test
+        run: |
+          # The database-backed tests (db.rs pool checkout, clips.rs
+          # lock test, worker.rs ingest test) run against the Postgres
+          # service above and skip silently without one; fail loudly if
+          # any of them skipped, so a missing database is caught here.
+          set -o pipefail
+          cargo test -- --nocapture 2>&1 | tee /tmp/cargo-test.log
+          if grep -q "skipping " /tmp/cargo-test.log; then
+            echo "::error::a database-backed Rust test skipped; Postgres must be up for cargo test"
+            exit 1
+          fi
 
       # run.ts builds the Bun bundle + client itself, so no separate build
       # step is needed. `bun install --frozen-lockfile` provides the

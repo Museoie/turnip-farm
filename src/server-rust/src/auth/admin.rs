@@ -28,8 +28,10 @@ use serde_json::json;
 
 use crate::auth::auth_client::{AuthClient, AuthError};
 use crate::auth::tokens::{new_session_token, sha256_hex};
+use crate::contrib::internal;
 use crate::db::DbPool;
 use crate::errors::{empty, json_response, ApiError, Body, ErrorCode};
+use crate::pipeline::{checkout, db_error};
 use crate::server::{AppState, BodyError, BodyReadError, Request};
 
 /// The role on the farm's service that opens the admin endpoints.
@@ -155,14 +157,14 @@ fn is_valid_session_token(token: &str) -> bool {
 }
 
 async fn delete_session(pool: &DbPool, token_hash: &str) -> Result<Option<String>, ApiError> {
-    let client = pool.get().await.map_err(|_| ApiError::internal())?;
+    let client = checkout(pool).await?;
     let rows = client
         .query(
             "DELETE FROM admin_sessions WHERE token_hash = $1 RETURNING refresh_token",
             &[&token_hash],
         )
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     Ok(rows
         .first()
         .and_then(|row| row.get::<_, Option<String>>("refresh_token")))
@@ -203,7 +205,7 @@ pub async fn require_admin_session(
     };
     let token_hash = sha256_hex(&token);
 
-    let pool_client = state.pool.get().await.map_err(|_| ApiError::internal())?;
+    let pool_client = checkout(&state.pool).await?;
     let rows = pool_client
         .query(
             "SELECT id::text AS id, username, role, refresh_token,
@@ -214,7 +216,7 @@ pub async fn require_admin_session(
             &[&token_hash],
         )
         .await
-        .map_err(|_| ApiError::internal())?;
+        .map_err(db_error)?;
     let row = match rows.first() {
         Some(row) => row,
         None => return Err(unauthenticated()),
@@ -255,7 +257,7 @@ pub async fn require_admin_session(
                 delete_session(&state.pool, &token_hash).await?;
                 return Err(unauthenticated());
             }
-            let pool_client = state.pool.get().await.map_err(|_| ApiError::internal())?;
+            let pool_client = checkout(&state.pool).await?;
             pool_client
                 .execute(
                     "UPDATE admin_sessions
@@ -274,7 +276,7 @@ pub async fn require_admin_session(
                     ],
                 )
                 .await
-                .map_err(|_| ApiError::internal())?;
+                .map_err(db_error)?;
             Ok(AdminSession {
                 id: session.id,
                 username: refreshed.claims.username,
@@ -297,7 +299,7 @@ pub async fn require_admin_session(
                 ))
             }
         }
-        Err(_) => Err(ApiError::internal()),
+        Err(error) => Err(internal(error)),
     }
 }
 
@@ -322,7 +324,7 @@ pub async fn handle_admin_login(state: Arc<AppState>, _req: Request) -> Response
         Err(AuthError::Unavailable(_)) => {
             redirect_response("/admin?signin=unavailable", &[], StatusCode::FOUND)
         }
-        Err(_) => ApiError::internal().into_response(),
+        Err(error) => internal(error).into_response(),
     }
 }
 
@@ -362,7 +364,7 @@ pub async fn handle_admin_callback(state: Arc<AppState>, req: Request) -> Respon
             AuthError::LoginError(_, _) | AuthError::InvalidToken(_) | AuthError::InvalidGrant(_),
         ) => return fail(SignInFailure::Failed),
         Err(AuthError::Unavailable(_)) => return fail(SignInFailure::Unavailable),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return internal(error).into_response(),
     };
     // The login cookie expires by itself within minutes; a new sign-in replaces it.
     if login.claims.role != ADMIN_ROLE {
@@ -381,9 +383,9 @@ pub async fn handle_admin_callback(state: Arc<AppState>, req: Request) -> Respon
     }
 
     let token = new_session_token();
-    let pool_client = match state.pool.get().await {
+    let pool_client = match checkout(&state.pool).await {
         Ok(client) => client,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return error.into_response(),
     };
     let inserted = pool_client
         .execute(
@@ -403,8 +405,8 @@ pub async fn handle_admin_callback(state: Arc<AppState>, req: Request) -> Respon
             ],
         )
         .await;
-    if inserted.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = inserted {
+        return db_error(error).into_response();
     }
     redirect_response(
         &login.return_to,
@@ -463,7 +465,9 @@ pub async fn handle_auth_events(state: Arc<AppState>, mut req: Request) -> Respo
             return ApiError::new(ErrorCode::ValidationError, "Event too large").into_response();
         }
         Err(BodyReadError::Timeout) => return BodyError::Timeout.into_response(),
-        Err(BodyReadError::Failed) => return ApiError::internal().into_response(),
+        Err(BodyReadError::Failed) => {
+            return internal("auth event body stream failed").into_response();
+        }
     };
     let body = match std::str::from_utf8(&bytes) {
         Ok(body) => body,
@@ -480,11 +484,11 @@ pub async fn handle_auth_events(state: Arc<AppState>, mut req: Request) -> Respo
             return ApiError::new(ErrorCode::AuthUnavailable, "Can't verify the event yet")
                 .into_response();
         }
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return internal(error).into_response(),
     };
-    let pool_client = match state.pool.get().await {
+    let pool_client = match checkout(&state.pool).await {
         Ok(client) => client,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return error.into_response(),
     };
     let result = match event.event_type.as_str() {
         "session.ended" => {
@@ -518,8 +522,8 @@ pub async fn handle_auth_events(state: Arc<AppState>, mut req: Request) -> Respo
         // known: acknowledge.
         _ => Ok(0),
     };
-    if result.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = result {
+        return db_error(error).into_response();
     }
     let mut response = Response::new(empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
@@ -545,11 +549,11 @@ pub async fn handle_admin_session(state: Arc<AppState>, req: Request) -> Respons
 
 /// Deletes expired admin sessions; run with the retention jobs.
 pub async fn purge_expired_admin_sessions(pool: &DbPool) -> Result<u64, ApiError> {
-    let client = pool.get().await.map_err(|_| ApiError::internal())?;
+    let client = checkout(pool).await?;
     client
         .execute("DELETE FROM admin_sessions WHERE expires_at <= now()", &[])
         .await
-        .map_err(|_| ApiError::internal())
+        .map_err(db_error)
 }
 
 /// The refresh-capable `AdminAuthenticator` for the pipeline builder's

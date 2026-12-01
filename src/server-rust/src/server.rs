@@ -120,11 +120,21 @@ pub struct JwksCache {
 pub struct AppState {
     pub config: Arc<Config>,
     pub pool: DbPool,
-    /// Outbound HTTP client (Apple, R2, the auth service). Built with the
-    /// system proxy, so it honours `HTTPS_PROXY` — the conformance harness
-    /// points it at a CONNECT proxy for the fakes — and with the system
-    /// roots, so it trusts the harness CA through `SSL_CERT_FILE`.
+    /// Outbound HTTP client (Apple, R2). Built with the system proxy, so
+    /// it honours `HTTPS_PROXY` — the conformance harness points it at a
+    /// CONNECT proxy for the fakes — and with the system roots, so it
+    /// trusts the harness CA through `SSL_CERT_FILE`. Bounded by
+    /// `HTTP_CONNECT_TIMEOUT` / `HTTP_READ_TIMEOUT` (see
+    /// `build_http_client`).
     pub http_client: reqwest::Client,
+    /// Outbound HTTP client for the admin auth service only: the same
+    /// connect timeout as `http_client`, plus a 30 s total deadline
+    /// (`HTTP_REQUEST_TIMEOUT`), but it never follows redirects — Bun
+    /// sets `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx
+    /// from the auth service is answered as-is instead of followed to
+    /// wherever it points. The Apple and R2 clients keep reqwest's
+    /// default redirect policy.
+    pub admin_http_client: reqwest::Client,
     pub limits: RateLimits,
     pub jwks_cache: RwLock<JwksCache>,
     /// The JWKS cache for Apple server-to-server notifications, separate
@@ -892,6 +902,78 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// The message carried by a caught panic, for the background-loop logs:
+/// a panic payload is usually a `&str` or a `String`; anything else is
+/// reported as unknown rather than silently dropping the message.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// How long an outbound call may take to connect: a blackholed host
+/// hangs the TCP handshake for the OS timeout (minutes) without this.
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an outbound call may take in total, from connecting until
+/// the response body has finished (reqwest's `timeout` is a total
+/// deadline, not a per-read idle timeout). Only the admin auth-service
+/// client uses this as its backstop: Apple's calls carry a tighter
+/// per-request 10 s timeout (`APPLE_TIMEOUT` in `auth/apple.rs`) and
+/// the auth service's a 5 s one (`TIMEOUT_MS` in
+/// `auth/auth_client.rs`), each overriding this one. R2 downloads bound
+/// idle reads instead (`HTTP_READ_TIMEOUT`); R2 uploads use a
+/// content-length-scaled total timeout (`put_timeout_for` in
+/// `r2/transport.rs`).
+pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long an R2 download may stay idle: reqwest's `read_timeout`
+/// bounds each read and resets after a successful one, so a stalled
+/// download times out but a slow-but-moving 64 MiB download is not cut
+/// off. Uploads do NOT use this: the read-timeout timer is created once
+/// per request and never resets while the body is uploading, so it would
+/// cap every upload at 30 s no matter how fast the bytes move. PUTs go
+/// through a separate client with a content-length-scaled total timeout
+/// instead (see `ReqwestTransport` in `r2/transport.rs`).
+pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The outbound HTTP client (Apple, R2 downloads): system proxy +
+/// system roots. R2 downloads up to 64 MiB, so the client bounds idle
+/// reads instead of imposing a total deadline (`HTTP_READ_TIMEOUT`);
+/// Apple's calls carry their own 10 s per-request timeout. R2 uploads
+/// do NOT use this client: `ReqwestTransport` routes PUTs to a separate
+/// client without `read_timeout`, with a per-request total timeout
+/// scaled to the content-length (`put_timeout_for` in
+/// `r2/transport.rs`).
+pub(crate) fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .build()
+        .expect("the outbound HTTP client builds")
+}
+
+/// The admin auth-service client: a 10 s connect timeout plus a 30 s
+/// total deadline (`HTTP_REQUEST_TIMEOUT`) — NOT the same timeouts as
+/// `build_http_client`, which bounds idle reads (`HTTP_READ_TIMEOUT`)
+/// and imposes no total deadline. It also never follows redirects — Bun
+/// sets `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx from
+/// the auth service is answered as-is instead of followed to wherever it
+/// points. Only the admin client differs; Apple and R2 keep reqwest's
+/// default redirect policy.
+pub(crate) fn build_admin_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the admin HTTP client builds")
+}
+
 /// Starts the server the way production starts it: reads the config (exits
 /// 1 with `Invalid configuration:\n  - ...` when it is invalid), builds
 /// the pool and the HTTP client, runs the retention job once, starts the
@@ -910,15 +992,15 @@ pub async fn run() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    let http_client = reqwest::Client::builder()
-        .build()
-        .context("could not build the HTTP client")?;
+    let http_client = build_http_client();
+    let admin_http_client = build_admin_http_client();
     let pool = create_pool(&config.database_url).context("could not build the database pool")?;
     let state = Arc::new(AppState {
         limits: RateLimits::new(config.trusted_proxies.clone()),
         config: Arc::new(config),
         pool,
         http_client,
+        admin_http_client,
         jwks_cache: RwLock::new(JwksCache::default()),
         notification_jwks_cache: RwLock::new(JwksCache::default()),
         admin_authenticator: Arc::new(crate::auth::admin::AuthAdminAuthenticator),
@@ -1071,6 +1153,56 @@ mod tests {
         assert_eq!(body_cap_for(&Method::GET, "/api/clips"), 65_536);
     }
 
+    #[tokio::test]
+    async fn admin_http_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A two-endpoint server: /redirect answers 302 to /target,
+        // /target answers 200. The admin client must surface the 302
+        // (Bun sets `redirect: "manual"`); the shared client follows it
+        // to the 200. If the two clients are ever merged back into one,
+        // this fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n])
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_string();
+                    let response = if path == "/redirect" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/redirect");
+        let admin = build_admin_http_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin.status().as_u16(), 302);
+        let shared = build_http_client().get(&url).send().await.unwrap();
+        assert_eq!(shared.status().as_u16(), 200);
+        serve.abort();
+    }
+
     #[test]
     fn parse_json_body_enforces_the_cap_and_the_object_shape() {
         let ok = parse_json_body(br#"{"a":1}"#, 65_536).unwrap();
@@ -1162,7 +1294,8 @@ mod tests {
         Arc::new(AppState {
             config: Arc::new(config),
             pool: create_pool("postgres://postgres:postgres@127.0.0.1:1/farm").unwrap(),
-            http_client: reqwest::Client::builder().build().unwrap(),
+            http_client: build_http_client(),
+            admin_http_client: build_admin_http_client(),
             limits: RateLimits::new(vec![]),
             jwks_cache: RwLock::new(JwksCache::default()),
             notification_jwks_cache: RwLock::new(JwksCache::default()),
