@@ -12,6 +12,7 @@ use http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::errors::{json_response, ApiError, Body, ErrorCode};
+use crate::pipeline::db_error;
 use crate::r2::{canonical_key_for, staging_key_for};
 use crate::server::{AppState, Request, MAX_JSON_BODY_BYTES};
 use hyper::Response;
@@ -22,8 +23,8 @@ use super::validate::{
     as_js_integer, is_source_key, is_source_key_value, is_video_id, is_video_id_value,
 };
 use super::{
-    authenticate_client, empty_response, invalid, json_ok, not_found, parse_body_lenient,
-    pool_client, r2_client, sha256_hex, take_user_rate_limit, to_iso_ms,
+    authenticate_client, empty_response, invalid, json_ok, log_internal, not_found,
+    parse_body_lenient, pool_client, r2_client, sha256_hex, take_user_rate_limit, to_iso_ms,
 };
 
 fn source_key_hash(req: &Request) -> Option<String> {
@@ -99,7 +100,7 @@ pub async fn handle_register_source(state: Arc<AppState>, mut req: Request) -> R
     };
     let tx = match client.transaction().await {
         Ok(tx) => tx,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     // §4: full replace on re-contribution, except ownership (first writer
     // wins) and sha256 (owned by ingest). No row → claimed under another
@@ -128,7 +129,7 @@ pub async fn handle_register_source(state: Arc<AppState>, mut req: Request) -> R
         .await;
     let row = match row {
         Ok(row) => row,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     let Some(row) = row else {
         return ApiError::new(
@@ -139,19 +140,18 @@ pub async fn handle_register_source(state: Arc<AppState>, mut req: Request) -> R
     };
     let inserted: bool = row.get("inserted");
     let sha256: Option<String> = row.get("sha256");
-    if tx
+    if let Err(error) = tx
         .execute(
             "INSERT INTO source_attribution (source_id, user_id) VALUES ($1, $2) \
              ON CONFLICT (source_id) DO UPDATE SET user_id = EXCLUDED.user_id, attributed_at = now()",
             &[&video_id, &user_id],
         )
         .await
-        .is_err()
     {
-        return ApiError::internal().into_response();
+        return db_error(error).into_response();
     }
-    if tx.commit().await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.commit().await {
+        return db_error(error).into_response();
     }
 
     // Cross-PR contract with the ingest worker: the presigned upload URL
@@ -214,7 +214,7 @@ pub async fn handle_get_source(state: Arc<AppState>, req: Request) -> Response<B
     let source = match source {
         Ok(Some(row)) => row,
         Ok(None) => return not_found().into_response(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
 
     let rows = client
@@ -231,7 +231,7 @@ pub async fn handle_get_source(state: Arc<AppState>, req: Request) -> Response<B
         .await;
     let rows = match rows {
         Ok(rows) => rows,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     let mut clips: Vec<ClipRow> = Vec::new();
     // Clip id → position in `clips`, so the per-row lookup is
@@ -283,7 +283,7 @@ pub async fn handle_get_source(state: Arc<AppState>, req: Request) -> Response<B
             .iter()
             .map(|r| r.get::<_, String>("version"))
             .collect::<Vec<_>>(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
 
     let sample_rate: f32 = source.get("sample_rate");
@@ -338,7 +338,7 @@ pub async fn handle_get_source_pose(state: Arc<AppState>, req: Request) -> Respo
     let source = match source {
         Ok(Some(row)) => row,
         Ok(None) => return not_found().into_response(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     if source.get::<_, Option<String>>("sha256").is_none() {
         return ApiError::new(ErrorCode::BlobMissing, "The pose blob is not ingested yet")
@@ -382,7 +382,7 @@ pub async fn handle_delete_source(state: Arc<AppState>, req: Request) -> Respons
     let source = match source {
         Ok(Some(row)) => row,
         Ok(None) => return not_found().into_response(),
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     let r2_key: String = source.get("r2_key");
     // Release the first checkout before the R2 deletes and the second
@@ -391,12 +391,14 @@ pub async fn handle_delete_source(state: Arc<AppState>, req: Request) -> Respons
     // exhaust the pool.
     drop(client);
     let r2 = r2_client(&state);
-    if r2.delete_object(&r2_key).await.is_err()
-        || r2
-            .delete_object(&staging_key_for(&source_id))
-            .await
-            .is_err()
-    {
+    // The second delete runs only when the first succeeded; either
+    // failure is logged and keeps the row so the client can retry.
+    let deleted = match r2.delete_object(&r2_key).await {
+        Err(error) => Err(error),
+        Ok(()) => r2.delete_object(&staging_key_for(&source_id)).await,
+    };
+    if let Err(error) = deleted {
+        log_internal(error);
         return ApiError::new(
             ErrorCode::Internal,
             "Could not delete the stored blob; retry later",
@@ -409,17 +411,16 @@ pub async fn handle_delete_source(state: Arc<AppState>, req: Request) -> Respons
     };
     let tx = match client.transaction().await {
         Ok(tx) => tx,
-        Err(_) => return ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
-    if tx
+    if let Err(error) = tx
         .execute("DELETE FROM sources WHERE id = $1", &[&source_id])
         .await
-        .is_err()
     {
-        return ApiError::internal().into_response();
+        return db_error(error).into_response();
     }
-    if tx.commit().await.is_err() {
-        return ApiError::internal().into_response();
+    if let Err(error) = tx.commit().await {
+        return db_error(error).into_response();
     }
     empty_response(StatusCode::NO_CONTENT)
 }

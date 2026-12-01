@@ -31,6 +31,7 @@ pub struct AppState {
     pub config: Arc<Config>,          // validated env (config.rs)
     pub pool: DbPool,                 // deadpool-postgres pool; no migrations
     pub http_client: reqwest::Client, // rustls, system proxy (HTTPS_PROXY)
+    pub admin_http_client: reqwest::Client, // as http_client, never follows redirects
     pub limits: RateLimits,           // the four token buckets
     pub jwks_cache: RwLock<JwksCache>, // Apple identity-token JWKS, replaced wholesale on refetch
     pub notification_jwks_cache: RwLock<JwksCache>, // Apple notification JWKS (separate)
@@ -43,11 +44,26 @@ pub struct AppState {
 - `pool` is created lazily: building it opens no connections, so a server
   with an unreachable database still starts and answers `/healthz`. The
   server never runs migrations — the harness runs `dbmate migrate` before
-  starting, and production runs it in the image's start command.
+  starting, and production runs it in the image's start command. A new
+  connection may take at most 10 s to establish (`PG_CONNECT_TIMEOUT` in
+  `db.rs`; an explicit `connect_timeout` in `DATABASE_URL` wins) — without
+  it a blackholed Postgres hangs each checkout for the OS TCP timeout,
+  and the startup retention run happens before the socket binds.
 - `http_client` is built with the system proxy, so it honours
   `HTTPS_PROXY` (the conformance harness points it at a CONNECT proxy for
   Apple/R2/the auth service), and with the system roots, so it trusts the
-  harness CA through `SSL_CERT_FILE`.
+  harness CA through `SSL_CERT_FILE`. Outbound calls are bounded: 10 s to
+  connect, 30 s total per request (`HTTP_CONNECT_TIMEOUT` /
+  `HTTP_REQUEST_TIMEOUT` in `server.rs`; reqwest's timeout is a total
+  deadline, from connecting until the response body has finished).
+  Apple's calls carry a tighter per-request 10 s timeout (`APPLE_TIMEOUT`
+  in `auth/apple.rs`) that overrides the 30 s one.
+- `admin_http_client` is the admin auth-service client: the same timeouts
+  as `http_client`, but it never follows redirects — Bun sets
+  `redirect: "manual"` (`src/auth/auth-client.ts`), so a 3xx from the auth
+  service is answered as-is instead of followed to wherever it points.
+  Only the admin client differs; Apple and R2 keep reqwest's default
+  redirect policy.
 - `jwks_cache` holds the Apple identity-token JWKS only (fetched on
   first use; a refetch replaces the key set wholesale, never merging by
   `kid`). Apple server-to-server notifications use the separate

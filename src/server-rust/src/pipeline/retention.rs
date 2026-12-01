@@ -19,9 +19,12 @@
 //! listener, then `start_retention_loop` for the repeats. The ingest
 //! poller belongs to the ingest module, not this one.
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures::FutureExt;
 
 use crate::db::DbPool;
 use crate::errors::ApiError;
@@ -179,6 +182,24 @@ impl RetentionHandle {
     }
 }
 
+/// One retention run, panic-isolated: a panic in any step is logged and
+/// the run returns normally, so the loop schedules the next run. A bare
+/// `tokio::spawn` ends the task on the first panic, and the loop would
+/// silently stop while `/healthz` keeps answering 200 — Bun's retention
+/// catches each step's rejection (`src/index.ts`), so a throw never
+/// kills its rescheduling timer either.
+async fn retention_tick(state: &AppState, deleter: Option<&Arc<dyn IdleAccountDeleter>>) {
+    if let Err(panic) = AssertUnwindSafe(run_retention_once(state, deleter))
+        .catch_unwind()
+        .await
+    {
+        eprintln!(
+            "retention run panicked: {}",
+            crate::server::panic_message(&*panic)
+        );
+    }
+}
+
 /// Starts the retention repeats: after the startup run (which
 /// `server::run()` awaits separately, before listening), runs the job every
 /// `RETENTION_INTERVAL_MS`, rescheduling after each run settles — a run
@@ -194,7 +215,7 @@ pub fn start_retention_loop(
         };
         loop {
             tokio::time::sleep(delay).await;
-            run_retention_once(&state, deleter.as_ref()).await;
+            retention_tick(&state, deleter.as_ref()).await;
         }
     });
     RetentionHandle {
@@ -226,6 +247,53 @@ mod tests {
             repeat_delay_ms(2_147_483_647),
             Some(Duration::from_millis(2_147_483_647))
         );
+    }
+
+    /// An idle-account deleter that panics on its first call and succeeds
+    /// after: the regression test for a panicking retention run not
+    /// killing the loop.
+    struct PanicOnceDeleter {
+        calls: Arc<std::sync::Mutex<u32>>,
+    }
+
+    impl IdleAccountDeleter for PanicOnceDeleter {
+        fn delete_idle_accounts<'a>(
+            &'a self,
+            _state: &'a AppState,
+        ) -> Pin<Box<dyn std::future::Future<Output = IdleAccountsOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                // Drop the guard before panicking: a panic while the
+                // guard is held poisons the mutex, and the next run's
+                // lock would fail with PoisonError instead of deleting.
+                let should_panic = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls == 1
+                };
+                if should_panic {
+                    panic!("boom: the first idle-account deletion panics");
+                }
+                Ok((0, 0))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_run_does_not_kill_the_retention_loop() {
+        // The pool points at a dead port, so the purge steps fail fast
+        // and log; the deleter is what panics. No live database needed.
+        let state = crate::pipeline::test_state("p");
+        let calls = Arc::new(std::sync::Mutex::new(0));
+        let deleter: Arc<dyn IdleAccountDeleter> = Arc::new(PanicOnceDeleter {
+            calls: Arc::clone(&calls),
+        });
+        // The first run panics in the deleter; retention_tick catches it
+        // and returns normally instead of unwinding out of the loop.
+        retention_tick(&state, Some(&deleter)).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
+        // The next run runs: the loop is still alive.
+        retention_tick(&state, Some(&deleter)).await;
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
 
     #[test]

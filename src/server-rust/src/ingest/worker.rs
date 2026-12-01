@@ -27,11 +27,13 @@
 //! `crate::contrib`), serialized with the training export's peaks.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use futures::FutureExt;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
@@ -213,8 +215,26 @@ async fn ingest(
     // held twice (the canonical bytes are the PUT body, bounded by the
     // canonical cap below).
     let staged_digest_b64 = BASE64_STANDARD.encode(Sha256::digest(&staged_bytes));
-    let canonical =
-        canonicalize_staged(&staged_bytes, MAX_CANONICAL_BLOB_BYTES).map_err(tkp1_failure)?;
+    // `canonicalize_staged` is pure CPU work (gunzip + resample + deflate
+    // over up to 64 MiB): run it on the blocking pool, not the async
+    // runtime. The production container has half a CPU, so the runtime
+    // has a single worker — a synchronous canonicalize would block every
+    // request for the whole ingest. The output bytes are unchanged (the
+    // Bun-fixture tests pin them), and the streaming behaviour from
+    // #98 is untouched: one 204-byte frame at a time, fresh
+    // deflate_sync_flush per 64 KiB block. A panic in the blocking task
+    // is a per-source ingest failure, not a dead poller (see `poll_tick`).
+    let canonical = tokio::task::spawn_blocking(move || {
+        canonicalize_staged(&staged_bytes, MAX_CANONICAL_BLOB_BYTES)
+    })
+    .await
+    .map_err(|error| {
+        IngestFailure::Ingest(IngestError::new(
+            "canonicalize-panicked",
+            Some(error.to_string()),
+        ))
+    })?
+    .map_err(tkp1_failure)?;
     if canonical.len() as u64 > MAX_CANONICAL_BLOB_BYTES {
         return Err(IngestError::new(
             "canonical-too-large",
@@ -335,6 +355,71 @@ fn r2_error_code(message: &str) -> String {
         .unwrap_or_else(|| "no code".to_string())
 }
 
+/// One poller tick, panic-isolated: a panic anywhere in the poll is
+/// logged and the tick returns normally, so the loop keeps ticking. A
+/// bare `tokio::spawn` ends the task on the first panic, and the poller
+/// would silently stop while `/healthz` keeps answering 200 — Bun wraps
+/// each tick in try/catch (`src/ingest/worker.ts`), so a throw never
+/// kills its `setInterval` either.
+async fn poll_tick(
+    store: &dyn BlobStore,
+    pool: &DbPool,
+    r2_server_errors_in_a_row: &mut u32,
+    interval_ms: u64,
+) {
+    let tick = AssertUnwindSafe(poll_staging_once(store, pool))
+        .catch_unwind()
+        .await;
+    match tick {
+        Ok(Ok(summary)) => {
+            *r2_server_errors_in_a_row = 0;
+            if summary.checked > 0 {
+                println!(
+                    "ingest poll: {} ingested, {} failed of {} staged",
+                    summary.ingested, summary.failed, summary.checked
+                );
+            }
+            for (source_id, error) in &summary.failures {
+                eprintln!("ingest failed for {source_id}: {error}");
+            }
+        }
+        Ok(Err(error)) => {
+            let is_5xx =
+                matches!(&error, R2Error::StoreFailed { status, .. } if *status >= 500);
+            *r2_server_errors_in_a_row = if is_5xx {
+                *r2_server_errors_in_a_row + 1
+            } else {
+                0
+            };
+            if is_5xx && *r2_server_errors_in_a_row < R2_5XX_IN_A_ROW_FOR_ERROR {
+                // R2 answers the odd 5xx; the next tick lists again.
+                if let R2Error::StoreFailed {
+                    status,
+                    operation,
+                    message,
+                } = &error
+                {
+                    let code = r2_error_code(message);
+                    eprintln!(
+                        "ingest poll skipped: R2 {operation} answered HTTP {status} ({code}), next try in {interval_ms}ms"
+                    );
+                }
+            } else {
+                eprintln!("ingest poll failed: {error}");
+            }
+        }
+        Err(panic) => {
+            // A panicking tick is not an R2 outage: reset the 5xx streak
+            // and keep ticking.
+            *r2_server_errors_in_a_row = 0;
+            eprintln!(
+                "ingest poll panicked: {}",
+                crate::server::panic_message(&*panic)
+            );
+        }
+    }
+}
+
 /// The "or poll" trigger: runs `poll_staging_once` immediately and then
 /// every `interval_ms`. One poll at a time — a tick never overlaps the
 /// previous one. Returns `None` when the interval is 0 (disabled).
@@ -360,45 +445,13 @@ pub fn start_ingest_poller(state: Arc<AppState>) -> Option<JoinHandle<()>> {
         let mut r2_server_errors_in_a_row: u32 = 0;
         loop {
             timer.tick().await;
-            match poll_staging_once(store.as_ref(), &pool).await {
-                Ok(summary) => {
-                    r2_server_errors_in_a_row = 0;
-                    if summary.checked > 0 {
-                        println!(
-                            "ingest poll: {} ingested, {} failed of {} staged",
-                            summary.ingested, summary.failed, summary.checked
-                        );
-                    }
-                    for (source_id, error) in &summary.failures {
-                        eprintln!("ingest failed for {source_id}: {error}");
-                    }
-                }
-                Err(error) => {
-                    let is_5xx =
-                        matches!(&error, R2Error::StoreFailed { status, .. } if *status >= 500);
-                    r2_server_errors_in_a_row = if is_5xx {
-                        r2_server_errors_in_a_row + 1
-                    } else {
-                        0
-                    };
-                    if is_5xx && r2_server_errors_in_a_row < R2_5XX_IN_A_ROW_FOR_ERROR {
-                        // R2 answers the odd 5xx; the next tick lists again.
-                        if let R2Error::StoreFailed {
-                            status,
-                            operation,
-                            message,
-                        } = &error
-                        {
-                            let code = r2_error_code(message);
-                            eprintln!(
-                                "ingest poll skipped: R2 {operation} answered HTTP {status} ({code}), next try in {interval_ms}ms"
-                            );
-                        }
-                    } else {
-                        eprintln!("ingest poll failed: {error}");
-                    }
-                }
-            }
+            poll_tick(
+                store.as_ref(),
+                &pool,
+                &mut r2_server_errors_in_a_row,
+                interval_ms,
+            )
+            .await;
         }
     }))
 }
@@ -542,6 +595,74 @@ mod tests {
                 })
             })
         }
+    }
+
+    /// A store whose first LIST panics and whose later LISTs are empty:
+    /// the regression test for a panicking tick not killing the poller.
+    struct PanicOnceStore {
+        lists: Mutex<u32>,
+    }
+
+    impl BlobStore for PanicOnceStore {
+        fn get<'a>(&'a self, _key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn put<'a>(
+            &'a self,
+            _key: &'a str,
+            _upload: BlobUpload,
+            _content_type: &'a str,
+        ) -> StoreFuture<'a, ()> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn delete<'a>(&'a self, _key: &'a str) -> StoreFuture<'a, ()> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn list_page<'a>(
+            &'a self,
+            _prefix: &'a str,
+            _continuation_token: Option<&'a str>,
+        ) -> StoreFuture<'a, ListPage> {
+            Box::pin(async move {
+                // Drop the guard before panicking: a panic while the
+                // guard is held poisons the mutex, and the next tick's
+                // lock would fail with PoisonError instead of listing.
+                let should_panic = {
+                    let mut lists = self.lists.lock().unwrap();
+                    *lists += 1;
+                    *lists == 1
+                };
+                if should_panic {
+                    panic!("boom: the first LIST panics");
+                }
+                Ok(ListPage {
+                    keys: Vec::new(),
+                    next_continuation_token: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tick_does_not_kill_the_poller() {
+        // The pool is never used (the LIST panics before any checkout on
+        // the first tick, and the second tick lists nothing), so a
+        // never-reachable URL keeps this test off the database.
+        let pool = crate::db::create_pool("postgres://postgres:postgres@127.0.0.1:1/farm").unwrap();
+        let store = PanicOnceStore {
+            lists: Mutex::new(0),
+        };
+        let mut errors_in_a_row = 0;
+        // The first tick panics inside the LIST; poll_tick catches it and
+        // returns normally instead of unwinding out of the loop.
+        poll_tick(&store, &pool, &mut errors_in_a_row, 100).await;
+        assert_eq!(*store.lists.lock().unwrap(), 1);
+        // The next tick runs: the loop is still alive.
+        poll_tick(&store, &pool, &mut errors_in_a_row, 100).await;
+        assert_eq!(*store.lists.lock().unwrap(), 2);
     }
 
     #[tokio::test]

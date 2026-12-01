@@ -30,6 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::db::DbPool;
 use crate::errors::{empty, error_response_details, json_response, ApiError, Body, ErrorCode};
 use crate::ingest::R2BlobStore;
+use crate::pipeline::{checkout, db_error};
 use crate::r2::{R2Client, R2Config};
 use crate::server::{AppState, BodyError, Request};
 
@@ -76,9 +77,27 @@ pub fn empty_response(status: StatusCode) -> Response<Body> {
 }
 
 /// A checked-out pool client; a checkout failure is a per-request 500,
-/// never a startup failure.
+/// never a startup failure. Routes through the pipeline's `checkout`,
+/// so the failure is logged the way the pipeline routes log it.
 pub async fn pool_client(state: &AppState) -> Result<deadpool_postgres::Client, ApiError> {
-    state.pool.get().await.map_err(|_| ApiError::internal())
+    checkout(&state.pool).await
+}
+
+/// Log an error that becomes a 500. The log line carries only the error
+/// itself — never request data (§8) — the way the Bun server logs each
+/// one (`src/app.ts` error handler) and the pipeline routes log theirs
+/// (`crate::pipeline::db_error`).
+pub fn log_internal(error: impl std::fmt::Debug) {
+    eprintln!("internal error: {error:?}");
+}
+
+/// A 500 from an error that is not a database failure (an R2 error, a
+/// value the database returned that cannot parse): log the error, then
+/// the bare 500. Database failures go through `crate::pipeline::db_error`
+/// instead, which logs them the same way.
+pub fn internal(error: impl std::fmt::Debug) -> ApiError {
+    log_internal(error);
+    ApiError::internal()
 }
 
 pub fn pool(state: &AppState) -> &DbPool {
@@ -168,7 +187,7 @@ pub async fn authenticate_client(
             &[&sha256_hex(&token)],
         )
         .await
-        .map_err(|_| ApiError::internal().into_response())?;
+        .map_err(db_error)?;
     let Some(row) = row else {
         return Err(unauthenticated("Invalid or expired session"));
     };
@@ -181,7 +200,7 @@ pub async fn authenticate_client(
         // Sessions are UUIDs; bind the parsed value (a &str cannot bind
         // to a uuid parameter, even with with-uuid-1).
         let Ok(session_uuid) = uuid::Uuid::parse_str(&session_id) else {
-            return Err(ApiError::internal().into_response());
+            return Err(internal("session id in the database is not a UUID").into_response());
         };
         if let Err(error) = client
             .execute(
@@ -191,8 +210,7 @@ pub async fn authenticate_client(
             )
             .await
         {
-            let _ = error;
-            return Err(ApiError::internal().into_response());
+            return Err(db_error(error).into_response());
         }
     }
     if row.get::<_, bool>("touch") {
@@ -204,8 +222,7 @@ pub async fn authenticate_client(
             )
             .await
         {
-            let _ = error;
-            return Err(ApiError::internal().into_response());
+            return Err(db_error(error).into_response());
         }
     }
     Ok(user_id)
@@ -228,7 +245,7 @@ pub async fn require_consent(state: &AppState, user_id: &str) -> Result<(), Resp
             &[&user_id, &(state.config.current_disclosure_version as i32)],
         )
         .await
-        .map_err(|_| ApiError::internal().into_response())?;
+        .map_err(db_error)?;
     if found.is_some() {
         return Ok(());
     }

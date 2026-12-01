@@ -4,8 +4,9 @@
 //! `{id}`. Reports are a moderation queue; they change no training data
 //! by themselves. The target is NOT looked up: `reports.target_id` has no
 //! foreign key, and an existence check would make source and clip ids an
-//! existence oracle (§7.2 ownership privacy). Nothing here is logged,
-//! since a log line would put a user id next to a target id (§8).
+//! existence oracle (§7.2 ownership privacy). Nothing about the request
+//! is logged: a database failure logs only the database error itself,
+//! never a user id next to a target id (§8).
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use http::StatusCode;
 use serde_json::json;
 
 use crate::errors::{json_response, Body};
+use crate::pipeline::db_error;
 use crate::server::{read_json_body, AppState, Request, MAX_JSON_BODY_BYTES};
 use hyper::Response;
 
@@ -92,7 +94,7 @@ pub async fn handle_post_report(state: Arc<AppState>, mut req: Request) -> Respo
         .await;
     let row = match row {
         Ok(row) => row,
-        Err(_) => return crate::errors::ApiError::internal().into_response(),
+        Err(error) => return db_error(error).into_response(),
     };
     json_response(
         StatusCode::CREATED,

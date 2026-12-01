@@ -220,7 +220,8 @@ mod test_support {
             }),
             pool: crate::db::create_pool("postgres://postgres:postgres@127.0.0.1:1/farm")
                 .unwrap(),
-            http_client: reqwest::Client::builder().build().unwrap(),
+            http_client: crate::server::build_http_client(),
+            admin_http_client: crate::server::build_admin_http_client(),
             limits: RateLimits::new(vec![]),
             jwks_cache: RwLock::new(JwksCache::default()),
             notification_jwks_cache: RwLock::new(JwksCache::default()),

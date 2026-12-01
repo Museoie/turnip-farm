@@ -14,6 +14,7 @@ use bytes::Bytes;
 use futures::Stream;
 
 use crate::r2::R2Error;
+use crate::server::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT};
 
 /// A chunked response body: each item is one chunk, or a transport error.
 pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, R2Error>> + Send>>;
@@ -109,9 +110,9 @@ pub trait HttpTransport: Send + Sync {
 ///
 /// The client is built with reqwest defaults (rustls + system proxy, so
 /// `HTTPS_PROXY` — which the conformance harness uses to route R2 hosts
-/// to the fakes — is honoured). Pass a custom client via
-/// `ReqwestTransport::new` when the caller must configure TLS (e.g. the
-/// harness's throwaway CA) or timeouts.
+/// to the fakes — is honoured), plus the connect/request timeouts in
+/// `server.rs`. Pass a custom client via `ReqwestTransport::new` when the
+/// caller must configure TLS (e.g. the harness's throwaway CA).
 pub struct ReqwestTransport {
     client: reqwest::Client,
 }
@@ -121,9 +122,14 @@ impl ReqwestTransport {
         Self { client }
     }
 
-    /// A default client: `reqwest::Client::builder().build()`.
+    /// A default client: the same timeouts as the server's outbound
+    /// client (`HTTP_CONNECT_TIMEOUT` / `HTTP_REQUEST_TIMEOUT` in
+    /// `server.rs`) — previously reqwest defaults, i.e. no timeout at
+    /// all, so a hung R2 hung the caller forever.
     pub fn default_client() -> reqwest::Client {
         reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
             .build()
             .expect("reqwest default client builds")
     }

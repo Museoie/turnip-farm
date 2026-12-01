@@ -15,7 +15,8 @@ use super::{
     authenticate_client, empty_response, invalid, parse_body_lenient,
     require_consent as require_consent_shared, take_user_rate_limit,
 };
-use crate::errors::{ApiError, Body};
+use crate::errors::Body;
+use crate::pipeline::db_error;
 use crate::server::{AppState, Request, MAX_JSON_BODY_BYTES};
 use hyper::Response;
 
@@ -88,8 +89,7 @@ pub async fn handle_post_consent(state: Arc<AppState>, mut req: Request) -> Resp
         )
         .await
     {
-        let _ = error;
-        return ApiError::internal().into_response();
+        return db_error(error).into_response();
     }
     empty_response(StatusCode::NO_CONTENT)
 }
