@@ -114,9 +114,9 @@ pub async fn delete_account(state: &AppState, user_id: &str) -> anyhow::Result<A
 
     match delete_account_data(state, user_id).await {
         Ok(()) => Ok(AccountDeletion::Deleted),
-        // The retry-later message stays, but the failure is logged the
-        // way the other 500s are: without the log line a database or R2
-        // outage behind a deletion is undebuggable.
+        // Log the failure the way the other 500s are logged: without
+        // the log line a database or R2 outage behind a deletion is
+        // undebuggable.
         Err(error) => {
             log_internal(error);
             Ok(AccountDeletion::BlobDeleteFailed)
