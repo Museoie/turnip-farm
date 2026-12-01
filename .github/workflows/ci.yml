@@ -214,7 +214,13 @@ jobs:
       # ingest runs during the smoke test. The image's CMD runs dbmate
       # migrations before starting the server, so no separate migrate
       # step is needed — dbmate --wait rides out a starting database.
+      # The secrets arrive through the step's env:, not interpolated
+      # into the script: GitHub Actions prints the substituted script,
+      # so interpolating them would publish the key in the job log.
       - name: Start Rust image
+        env:
+          SMOKE_APPLE_PRIVATE_KEY: ${{ steps.secrets.outputs.SMOKE_APPLE_PRIVATE_KEY }}
+          SMOKE_APPLE_REFRESH_TOKEN_KEY: ${{ steps.secrets.outputs.SMOKE_APPLE_REFRESH_TOKEN_KEY }}
         run: |
           cat > /tmp/smoke.env <<EOF
           DATABASE_URL=postgres://turnip:turnip@localhost:5432/turnip?sslmode=disable
@@ -225,8 +231,8 @@ jobs:
           APP_BUNDLE_ID=com.example.turnip-farm
           APPLE_TEAM_ID=DUMMYTEAMID
           APPLE_KEY_ID=DUMMYKEYID
-          APPLE_PRIVATE_KEY=${{ steps.secrets.outputs.SMOKE_APPLE_PRIVATE_KEY }}
-          APPLE_REFRESH_TOKEN_KEY=${{ steps.secrets.outputs.SMOKE_APPLE_REFRESH_TOKEN_KEY }}
+          APPLE_PRIVATE_KEY=$SMOKE_APPLE_PRIVATE_KEY
+          APPLE_REFRESH_TOKEN_KEY=$SMOKE_APPLE_REFRESH_TOKEN_KEY
           TURNIP_PIPELINE_KEY=dummy-pipeline-key
           INGEST_POLL_INTERVAL_MS=0
           EOF
@@ -259,12 +265,16 @@ jobs:
           curl --fail --show-error http://localhost:3000/api/taxonomy/current
 
       # Runs even if the smoke test failed, so a failed run does not leave
-      # the container behind. `docker stop` exiting 0 is the assertion,
-      # and the container must then be gone from `docker ps`.
+      # the container behind. `docker stop` exiting 0 is not the
+      # assertion: it returns 0 whether the container exits 0 on SIGTERM
+      # or is SIGKILLed after the 10 s grace period (exit 137). Assert
+      # the container's own exit code is 0, which proves the server shut
+      # down cleanly on SIGTERM (the tokio::signal handler).
       - name: Stop Rust image
         if: always()
         run: |
           if [ -n "$(docker ps --all --quiet --filter name=turnip-farm-rust-smoke)" ]; then
             docker stop turnip-farm-rust-smoke
             test -z "$(docker ps --quiet --filter name=turnip-farm-rust-smoke)"
+            test "$(docker inspect --format '{{.State.ExitCode}}' turnip-farm-rust-smoke)" = 0
           fi

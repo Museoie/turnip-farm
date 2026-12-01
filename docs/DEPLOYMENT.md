@@ -151,18 +151,20 @@ only dbmate, the client, the migrations and the Rust binaries
 (`Dockerfile.rust`) — so `docker exec <container> bun run ...` stops
 working once production runs it. The Bun image keeps being published
 (CD pushes `turnip-farm` beside `turnip-farm-rust`), so run each script
-as a one-off `docker run` of it, with the deploy's env file and network:
+as a one-off `docker run` of it, with the runbook's env file and host
+networking:
 
 ```sh
-docker run --rm --env-file /etc/turnip-farm/env --network <network> <docker-hub-user>/turnip-farm:latest bun run moderation:block <account_id>
+docker run --rm --env-file /etc/turnip-farm/env --network host <docker-hub-user>/turnip-farm:latest bun run moderation:block <account_id>
 ```
 
-`/etc/turnip-farm/env` is the runbook's env file (§2); `<network>` is
-the network the production container runs on — fill in the deploy's
-values. The one-off container needs the same database reachability as
-the production container, which is what the shared network gives it;
-`--rm` removes it when the script exits. A `:sha-<7>` tag pins the exact
-build instead of `latest` when that matters.
+`/etc/turnip-farm/env` is the runbook's env file (§2), whose
+`DATABASE_URL` points at `localhost:5432` — Postgres on the droplet
+itself (§3). `--network host` gives the one-off container the host's
+network, so that `localhost:5432` reaches the droplet's Postgres; on
+any other network the container's own loopback would refuse the
+connection. `--rm` removes it when the script exits. A `:sha-<7>` tag
+pins the exact build instead of `latest` when that matters.
 
 This covers all eight scripts: `moderation:block`,
 `moderation:source-account`, `labels:candidates`, `labels:promote`,
