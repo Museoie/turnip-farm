@@ -1,6 +1,8 @@
-# The farm's production image (docs/DEPLOYMENT.md §2). On start it applies
-# pending migrations, then runs the bundled server. Configuration comes from
-# the environment only (README, Configuration); no .env file is copied in.
+# The Bun server's image, published as turnip-farm-bun: the maintainer
+# scripts run from it (docs/DEPLOYMENT.md §5). The production image is
+# `Dockerfile.rust`. On start it applies pending migrations, then runs the
+# bundled server. Configuration comes from the environment only (README,
+# Configuration); no .env file is copied in.
 
 # The Bun version pinned by `packageManager` in package.json.
 FROM oven/bun:1.4.4 AS builder
@@ -34,7 +36,7 @@ COPY --from=builder /usr/local/bin/dbmate /usr/local/bin/dbmate
 COPY --chown=bun:bun --from=builder /app/build ./build
 COPY --chown=bun:bun db/migrations ./db/migrations
 # The maintainer scripts run from source and need no node_modules:
-#   docker exec <container> bun run moderation:block <account_id>
+#   docker run --rm --env-file <env file> --network host <user>/turnip-farm-bun:latest bun run moderation:block <account_id>
 COPY --chown=bun:bun package.json ./
 COPY --chown=bun:bun src src
 COPY --chown=bun:bun scripts scripts
