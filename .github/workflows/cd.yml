@@ -1,6 +1,6 @@
 name: CD
 
-# Publishes the image to Docker Hub and triggers the host's deploy hook. Runs
+# Publishes the images to Docker Hub and triggers the host's deploy hook. Runs
 # after CI passes on a push to main, not on the push itself: the image build
 # skips the database tests, which only CI runs, and only green main commits
 # are deployed (docs/DEPLOYMENT.md §5).
@@ -27,7 +27,10 @@ jobs:
   docker-push:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The Rust release build from a cold cache is slow (CI's `image` job
+    # gives it 30 minutes for the same reason), and this job builds both
+    # images, so 15 minutes does not fit.
+    timeout-minutes: 45
     outputs:
       sha: ${{ steps.tip.outputs.sha }}
     steps:
@@ -73,6 +76,21 @@ jobs:
           tags: |
             ${{ secrets.DOCKER_HUB_USERNAME }}/turnip-farm:latest
             ${{ secrets.DOCKER_HUB_USERNAME }}/turnip-farm:sha-${{ steps.tip.outputs.short }}
+
+      # The Rust image, beside the Bun image, with the same tag scheme.
+      # The deploy hook still deploys the Bun image; the Rust image is
+      # published so production can switch to it (and back) with a
+      # one-line deploy change, and so the maintainer scripts keep a
+      # Bun image to run from after cutover (docs/DEPLOYMENT.md §5).
+      - if: steps.tip.outputs.sha != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.rust
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/turnip-farm-rust:latest
+            ${{ secrets.DOCKER_HUB_USERNAME }}/turnip-farm-rust:sha-${{ steps.tip.outputs.short }}
 
   deploy:
     needs: docker-push

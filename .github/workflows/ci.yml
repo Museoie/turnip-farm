@@ -148,9 +148,13 @@ jobs:
 
   # Builds the production images without pushing them, so a broken
   # Dockerfile fails the PR instead of CD after merge. CD runs only once
-  # CI passes. Only `Dockerfile` is what CD publishes and deploys; the
-  # Rust image (`Dockerfile.rust`) is built here so it cannot rot, and
-  # is never pushed.
+  # CI passes. CD publishes both images: `Dockerfile` as turnip-farm,
+  # which it also deploys, and `Dockerfile.rust` as turnip-farm-rust,
+  # which production runs after cutover. The Rust image is built here so
+  # it cannot rot, and this job also boots it as a container and
+  # smoke-tests it (below), because the conformance suite runs the debug
+  # binary directly and never exercises the image's start command, its
+  # healthcheck binary, its non-root user, or its CA roots.
   image:
     runs-on: ubuntu-latest
     # The Rust image builds a release binary from a cold cache (the
@@ -158,6 +162,20 @@ jobs:
     # image's 10 minutes. Clippy and the unit tests run in the
     # `conformance` job, not in this build.
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: turnip
+          POSTGRES_PASSWORD: turnip
+          POSTGRES_DB: turnip
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U turnip -d turnip"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -168,3 +186,89 @@ jobs:
 
       - name: Build Rust image
         run: docker build --file Dockerfile.rust --tag turnip-farm-rust:ci .
+
+      # The service Postgres is reachable on the runner at localhost:5432
+      # (mapped port), and the container runs with --network host so it
+      # sees the same localhost:5432; the healthcheck binary connects to
+      # localhost:$PORT, which is the same address either way. A
+      # user-defined bridge network would need host.docker.internal
+      # instead; host networking keeps one address for both sides.
+      # INGEST_POLL_INTERVAL_MS=0 disables the ingest poller, so no
+      # ingest runs during the smoke test. The image's CMD runs dbmate
+      # migrations before starting the server, so no separate migrate
+      # step is needed — dbmate --wait rides out a starting database.
+      # The server validates APPLE_PRIVATE_KEY at startup (config.rs):
+      # it must be a valid ES256 PKCS#8 PEM, so generate one here rather
+      # than committing a test key. The config resolves literal `\n`
+      # escapes, so the one-line form passes through the environment.
+      # APPLE_REFRESH_TOKEN_KEY is 32 random bytes base64; the rest are
+      # fixed dummy strings — nothing here talks to a real upstream.
+      # The key is generated inside this step, never written to the repo,
+      # and dies with the runner. It must stay inside this step: Actions
+      # prints a step's `env:` block and the substituted `run:` script,
+      # so passing a secret through a step output or `env:` would publish
+      # it in the job log — only values from `secrets.*` or registered
+      # with `::add-mask::` are redacted, and a generated value is
+      # neither. Shell variables set and used inside the step are never
+      # printed, so the key never appears in the log.
+      - name: Start Rust image
+        run: |
+          pem=$(openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null | openssl pkcs8 -topk8 -nocrypt)
+          pem_one_line=${pem//$'\n'/'\n'}
+          refresh_key=$(openssl rand -base64 32)
+          cat > /tmp/smoke.env <<EOF
+          DATABASE_URL=postgres://turnip:turnip@localhost:5432/turnip?sslmode=disable
+          R2_ACCOUNT_ID=dummy
+          R2_ACCESS_KEY_ID=dummy
+          R2_SECRET_ACCESS_KEY=dummy
+          R2_BUCKET=dummy
+          APP_BUNDLE_ID=com.example.turnip-farm
+          APPLE_TEAM_ID=DUMMYTEAMID
+          APPLE_KEY_ID=DUMMYKEYID
+          APPLE_PRIVATE_KEY=$pem_one_line
+          APPLE_REFRESH_TOKEN_KEY=$refresh_key
+          TURNIP_PIPELINE_KEY=dummy-pipeline-key
+          INGEST_POLL_INTERVAL_MS=0
+          EOF
+          docker run --detach --name turnip-farm-rust-smoke --network host \
+            --env-file /tmp/smoke.env turnip-farm-rust:ci
+
+      # The HEALTHCHECK has --start-period=30s, and the first check runs
+      # after it, so allow 120s: dbmate migrations plus the server start,
+      # then the healthcheck's own first pass.
+      - name: Wait for the Rust image to turn healthy
+        run: |
+          for attempt in $(seq 1 60); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' turnip-farm-rust-smoke)
+            case "$status" in
+              healthy) echo "healthy after $attempt checks"; exit 0 ;;
+              unhealthy) echo "container turned unhealthy"; docker logs turnip-farm-rust-smoke; exit 1 ;;
+            esac
+            sleep 2
+          done
+          echo "container never turned healthy (last status: $status)"
+          docker logs turnip-farm-rust-smoke
+          exit 1
+
+      # /healthz proves the server answers; /api/taxonomy/current is
+      # public and database-backed, so it proves the server reached
+      # Postgres through the container's dbmate + server path.
+      - name: Smoke-test the Rust image
+        run: |
+          curl --fail --show-error http://localhost:3000/healthz | grep '"status":"ok"'
+          curl --fail --show-error http://localhost:3000/api/taxonomy/current
+
+      # Runs even if the smoke test failed, so a failed run does not leave
+      # the container behind. `docker stop` exiting 0 is not the
+      # assertion: it returns 0 whether the container exits 0 on SIGTERM
+      # or is SIGKILLed after the 10 s grace period (exit 137). Assert
+      # the container's own exit code is 0, which proves the server shut
+      # down cleanly on SIGTERM (the tokio::signal handler).
+      - name: Stop Rust image
+        if: always()
+        run: |
+          if [ -n "$(docker ps --all --quiet --filter name=turnip-farm-rust-smoke)" ]; then
+            docker stop turnip-farm-rust-smoke
+            test -z "$(docker ps --quiet --filter name=turnip-farm-rust-smoke)"
+            test "$(docker inspect --format '{{.State.ExitCode}}' turnip-farm-rust-smoke)" = 0
+          fi

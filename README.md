@@ -139,9 +139,9 @@ db/
   testing.ts       helpers for tests that need a database
 docs/              design documents (see above)
 Dockerfile         the production image (see Deployment)
-Dockerfile.rust    the Rust-server image (built by CI, never pushed or deployed)
+Dockerfile.rust    the Rust-server image (built by CI, published by CD as turnip-farm-rust)
 .github/workflows/ CI: install, migrate, re-run newest migration, typecheck, test, build,
-                   and build the image; CD: publish the image and deploy it once CI
+                   and build the images; CD: publish the images and deploy the Bun one once CI
                    passes on main
 ```
 
@@ -287,8 +287,8 @@ exits with status 1 and lists every problem at once.
 farm also ships as a Docker image, built from the `Dockerfile`. There is
 a second image, built from `Dockerfile.rust`, with the Rust server
 (`src/server-rust`) in place of the Bun bundle and the same `build/`
-layout; CI builds it but never pushes it, and CD does not deploy it —
-production runs the Bun image until a Rust cutover is decided.
+layout; CD publishes it as `turnip-farm-rust` beside the Bun image,
+and production runs the Bun image until a Rust cutover is decided.
 
 - On start it applies pending migrations with dbmate, waiting for a
   database that is still starting, then runs the bundle. Migrations are
@@ -304,8 +304,10 @@ production runs the Bun image until a Rust cutover is decided.
 The CD workflow runs once CI passes on a push to `main`. It builds
 `main`'s tip, and only once CI has passed for that commit, so CI runs that
 finish out of order never deploy an older commit. It pushes
-`turnip-farm:latest` and `turnip-farm:sha-<short sha>` to Docker Hub, then
-calls the host's deploy hook. Runs queue rather than cancel each other. A
+`turnip-farm:latest` and `turnip-farm:sha-<short sha>` to Docker Hub, and
+the Rust image as `turnip-farm-rust:latest` and
+`turnip-farm-rust:sha-<short sha>`, then calls the host's deploy hook
+(which still deploys the Bun image). Runs queue rather than cancel each other. A
 hook that is busy with another deploy or briefly unreachable is called
 again a minute later, up to 10 tries. It needs four repository secrets:
 `DOCKER_HUB_USERNAME`, `DOCKER_HUB_ACCESS_TOKEN`, `DEPLOY_URL` and
