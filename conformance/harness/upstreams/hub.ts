@@ -1,16 +1,20 @@
 /**
- * The servers' view of the internet during a conformance run.
+ * The server's view of the internet during a conformance run.
  *
- * Both servers reach their upstreams (Apple, R2, the auth service) over
- * HTTPS at fixed host names. Rather than teach either server a test-only
- * base URL, each is started with `HTTPS_PROXY` pointing at the proxy below
- * and with the test certificate authority trusted. The proxy accepts
+ * The server reaches its upstreams (Apple, R2, the auth service) over
+ * HTTPS at fixed host names. Rather than teach it a test-only base URL,
+ * each started server gets `HTTPS_PROXY` pointing at the proxy below and
+ * trusts the test certificate authority. The proxy accepts
  * `CONNECT host:443` for any host and hands the connection to one local TLS
  * server, which answers from the handlers registered per host.
  *
- * A host nobody registered answers 502 and is listed in `unhandled`, so a
- * server that calls something unexpected fails loudly instead of reaching the
- * real service.
+ * Each fake checks every request the way the real service does, and answers
+ * one that breaks the service's contract the way that service would. It also
+ * records it here as a contract violation; an unclaimed violation fails the
+ * test (the afterEach in harness/preload.ts) and the stack's stop. A call no
+ * fake models (a host or path nobody registered) is a violation too, answered
+ * 502, so a server that calls something unexpected fails loudly instead of
+ * reaching the real service.
  */
 import net from "node:net";
 import { ensureCerts } from "../certs";
@@ -31,8 +35,15 @@ export interface UpstreamRequest {
   form: URLSearchParams;
   /** Milliseconds since the epoch when it arrived. */
   at: number;
-  /** The `unordered` window it arrived in, if any. */
-  unordered?: number;
+}
+
+/** A request a fake refused because the real service would have: the server broke its contract. */
+export interface ContractViolation {
+  host: string;
+  method: string;
+  path: string;
+  /** The rule the request broke, as the fake states it. */
+  rule: string;
 }
 
 export type UpstreamHandler = (
@@ -45,6 +56,17 @@ export const jsonResponse = (status: number, body: unknown, headers: Record<stri
     headers: { "Content-Type": "application/json", ...headers },
   });
 
+/** The hubs of the stacks now running. */
+const liveHubs = new Set<UpstreamHub>();
+
+/** The unclaimed violations of every running hub, forgotten as they are returned (preload.ts's afterEach). */
+export const takeAllContractViolations = (): ContractViolation[] => [...liveHubs].flatMap((hub) => hub.takeViolations());
+
+/** The failure message for `violations`. */
+export const describeViolations = (violations: ContractViolation[]): string =>
+  "The server broke an upstream service's contract (harness/upstreams/; claim an intended one with hub.takeViolations):\n" +
+  violations.map((v) => `  - ${v.method} ${v.host}${v.path}: ${v.rule}`).join("\n");
+
 const parseJson = (text: string): unknown => {
   try {
     return JSON.parse(text);
@@ -56,12 +78,9 @@ const parseJson = (text: string): unknown => {
 export class UpstreamHub {
   /** Every request any upstream host received, oldest first. */
   readonly requests: UpstreamRequest[] = [];
-  /** Requests to hosts or paths no handler answered. */
-  readonly unhandled: UpstreamRequest[] = [];
+  private readonly violations: ContractViolation[] = [];
   private readonly handlers = new Map<string, UpstreamHandler[]>();
   private readonly down = new Set<string>();
-  private windows = 0;
-  private openWindow: number | undefined;
   private readonly sockets = new Set<net.Socket>();
   private readonly tls: ReturnType<typeof Bun.serve>;
   private readonly proxy: net.Server;
@@ -84,6 +103,7 @@ export class UpstreamHub {
     const hub = new UpstreamHub();
     await new Promise<void>((resolve) => hub.proxy.listen(0, "127.0.0.1", resolve));
     hub.proxyPort = (hub.proxy.address() as net.AddressInfo).port;
+    liveHubs.add(hub);
     return hub;
   }
 
@@ -128,8 +148,8 @@ export class UpstreamHub {
   async answer(request: Request, host: string): Promise<Response> {
     const url = new URL(request.url);
     // Read bytes, not text: R2 PUTs carry gzip blobs, and decoding them as
-    // UTF-8 would corrupt them. The recorded body is capped (below) so a
-    // blob does not flood the transcript; the bytes live on for the fake.
+    // UTF-8 would corrupt them. The logged body is capped (below); the
+    // bytes live on for the fake.
     const bytes =
       request.method === "GET" || request.method === "HEAD"
         ? new Uint8Array(0)
@@ -146,15 +166,13 @@ export class UpstreamHub {
       search: url.search.replace(/^\?/, ""),
       query: Object.fromEntries(url.searchParams),
       headers,
-      // Cap the recorded body: an ingest PUT carries a gzip blob, and the
-      // transcript must stay readable. Blob bytes are asserted through the
-      // fake R2's store instead.
+      // Cap the logged body: an ingest PUT carries a gzip blob. Blob bytes
+      // are asserted through the fake R2's store instead.
       body: body.slice(0, 20_000),
       bytes,
       json: parseJson(body),
       form: new URLSearchParams(body),
       at: Date.now(),
-      unordered: this.openWindow,
     };
     this.requests.push(seen);
     if (this.down.has(host)) return new Response(null, { status: 503 });
@@ -162,8 +180,34 @@ export class UpstreamHub {
       const response = await handler(seen);
       if (response) return response;
     }
-    this.unhandled.push(seen);
+    this.violation(seen, "no fake models this call: the server called a host or path the suite does not expect");
     return jsonResponse(502, { error: `conformance harness: nothing answers ${seen.method} ${host}${seen.path}` });
+  }
+
+  /**
+   * Records that `request` broke `rule` of the real service's contract and
+   * returns `answer`, the real service's answer to it:
+   * `return hub.refuse(request, "…", jsonResponse(400, …))`.
+   */
+  refuse(request: UpstreamRequest, rule: string, answer: Response): Response {
+    this.violation(request, rule);
+    return answer;
+  }
+
+  /** Records that `request` broke `rule` of the real service's contract. */
+  violation(request: UpstreamRequest, rule: string): void {
+    this.violations.push({ host: request.host, method: request.method, path: request.path, rule });
+  }
+
+  /**
+   * Claims the violations recorded so far (those `match` accepts, or all),
+   * so they no longer fail the test: for a test that makes the server break
+   * a contract on purpose, and asserts that it did.
+   */
+  takeViolations(match: (violation: ContractViolation) => boolean = () => true): ContractViolation[] {
+    const taken = this.violations.filter(match);
+    for (const violation of taken) this.violations.splice(this.violations.indexOf(violation), 1);
+    return taken;
   }
 
   /**
@@ -182,23 +226,6 @@ export class UpstreamHub {
     };
   }
 
-  /**
-   * Runs `run`, marking the requests that arrive meanwhile as one window whose
-   * order the transcript comparison ignores (it compares them as a set, per
-   * host). For a request the reference server answers with upstream calls it
-   * starts at once and that reach the upstream in no fixed order; every call
-   * must have arrived by the time `run` resolves.
-   */
-  async unordered<T>(run: () => Promise<T>): Promise<T> {
-    this.windows += 1;
-    this.openWindow = this.windows;
-    try {
-      return await run();
-    } finally {
-      this.openWindow = undefined;
-    }
-  }
-
   /** Makes `host` unreachable (connections are dropped) until set back. */
   setDown(host: string, isDown: boolean): void {
     if (isDown) this.down.add(host);
@@ -213,10 +240,10 @@ export class UpstreamHub {
   /** Forgets the request log; handlers stay. */
   clearSeen(): void {
     this.requests.length = 0;
-    this.unhandled.length = 0;
   }
 
   async stop(): Promise<void> {
+    liveHubs.delete(this);
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve) => this.proxy.close(() => resolve()));
     await this.tls.stop(true);

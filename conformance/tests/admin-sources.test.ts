@@ -6,6 +6,7 @@ import { seedQuarantine } from "../harness/seed/pipeline";
 import { startStack, type Stack } from "../harness/stack";
 import { encodeStagedTkp1, sha256Hex } from "../harness/tkp1";
 import type { ApiClient } from "../harness/client";
+import { enforceHeaderPolicyOnResponse } from "../harness/header-policy";
 
 describe("admin sources", () => {
   let stack: Stack;
@@ -69,7 +70,7 @@ describe("admin sources", () => {
 
     test("row shape: fields, clips with sorted distinct names, ingested and quarantined flags", async () => {
       const ingestedAt = new Date("2026-01-02T03:04:05.123456Z");
-      const { sourceId } = await setupSource({
+      const { sourceId, clipId } = await setupSource({
         ingestedAt,
         labels: [
           { name: "gainer", origin: "vocabulary" },
@@ -84,22 +85,37 @@ describe("admin sources", () => {
       expect(result.status).toBe(200);
       expect(result.headers.get("cache-control")).toBe("no-store");
       const sources = result.body.sources as Record<string, unknown>[];
-      const row = sources.find((s) => s.id === sourceId)!;
-      expect(row.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
-      expect(row.ingested_at).toBe("2026-01-02T03:04:05.123000Z");
-      expect(row.frame_count).toBe(100);
-      expect(row.sample_rate).toBe(10);
-      expect(row.ingested).toBe(true);
-      expect(row.holdout).toBe(false);
-      expect(row.quarantined).toBe(false);
-      const clips = row.clips as { id: string; start_frame: number; end_frame: number; names: string[] }[];
-      expect(clips).toHaveLength(1);
-      expect(clips[0]!.names).toEqual(["cork", "gainer"]);
-      const quarantinedRow = sources.find((s) => s.id === quarantined.sourceId)!;
-      expect(quarantinedRow.quarantined).toBe(true);
-      const un_ingestedRow = sources.find((s) => s.id === un_ingested.sourceId)!;
-      expect(un_ingestedRow.ingested).toBe(false);
-      expect(un_ingestedRow.ingested_at).toBeNull();
+      // Whole rows: every field the endpoint answers, and nothing else.
+      const seeded = {
+        created_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/),
+        frame_count: 100,
+        sample_rate: 10,
+        holdout: false,
+      };
+      expect(sources.find((s) => s.id === sourceId)).toEqual({
+        id: sourceId,
+        ...seeded,
+        ingested: true,
+        ingested_at: "2026-01-02T03:04:05.123000Z",
+        quarantined: false,
+        clips: [{ id: clipId, start_frame: 0, end_frame: 10, names: ["cork", "gainer"] }],
+      });
+      expect(sources.find((s) => s.id === quarantined.sourceId)).toEqual({
+        id: quarantined.sourceId,
+        ...seeded,
+        ingested: true,
+        ingested_at: null,
+        quarantined: true,
+        clips: [],
+      });
+      expect(sources.find((s) => s.id === un_ingested.sourceId)).toEqual({
+        id: un_ingested.sourceId,
+        ...seeded,
+        ingested: false,
+        ingested_at: null,
+        quarantined: false,
+        clips: [],
+      });
     });
 
     test("holdout filter: true, false, and all", async () => {
@@ -238,6 +254,8 @@ describe("admin sources", () => {
       });
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toBe("application/gzip");
+      // Read with raw fetch to see the stream fail, so the client's header check is run here.
+      enforceHeaderPolicyOnResponse("GET", `/api/admin/sources/${sourceId}/pose`, res, "(streamed)");
       const reader = res.body!.getReader();
       let total = 0;
       let errored = false;
@@ -263,7 +281,10 @@ describe("admin sources", () => {
       expect(res.headers.get("content-type")).toBe("application/gzip");
       expect(res.headers.get("x-content-type-options")).toBe("nosniff");
       expect(res.headers.get("cache-control")).toBe("no-store");
-      expect(Buffer.from(await res.arrayBuffer()).equals(staged)).toBe(true);
+      const body = Buffer.from(await res.arrayBuffer());
+      expect(body.equals(staged)).toBe(true);
+      // Read with raw fetch for the exact bytes, so the client's header check is run here.
+      enforceHeaderPolicyOnResponse("GET", `/api/admin/sources/${sourceId}/pose`, res, body.length > 0 ? "(binary)" : "");
     });
   });
 

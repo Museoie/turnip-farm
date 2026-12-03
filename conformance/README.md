@@ -1,99 +1,109 @@
 # Conformance suite
 
-One set of tests for the farm's HTTP API, run unchanged against the Bun backend
-(`src/`, built to `build/server/bundle.js`) and the Rust backend
-(`target/debug/turnip-farm-server`, PR 2). The tests drive a real server
+The tests for the farm's HTTP API, run against the server (`src/server`,
+built to `target/debug/turnip-farm-server`). The tests drive a real server
 process over HTTP against a real PostgreSQL database, with every outside
-service (Apple, R2, the admin auth service) replaced by a fake. Neither
-server has test-only code: each is started the way production starts it.
+service (Apple, R2, the admin auth service) replaced by a fake. The server
+has no test-only code: it is started the way production starts it.
 
 ```bash
-bun run test:conformance                 # both servers, then compare their answers
-bun run test:conformance:bun             # the Bun server only
-bun run test:conformance:rust            # the Rust server only (builds it first)
+bun run test:conformance                 # builds the server and the client, runs the suite
 bun conformance/run.ts tests/sources.test.ts --tz America/Los_Angeles
-cd conformance && CONFORMANCE_TARGET=bun bun test --timeout 30000 tests/sources.test.ts   # one file, directly
+cd conformance && bun test --timeout 30000 tests/sources.test.ts   # one file, directly, against an existing build
 ```
 
 It needs a PostgreSQL the run may create databases in (default
 `postgres:postgres@127.0.0.1:5432`; override with `CONFORMANCE_PG_HOST`,
 `_PORT`, `_USER`, `_PASSWORD`), with `max_connections` of a few hundred
 since each started server keeps a pool, and the `openssl` command.
-`CONFORMANCE_VERBOSE=1` echoes each server's log.
+`CONFORMANCE_VERBOSE=1` echoes each server's log, and
+`CONFORMANCE_SERVER_BIN` runs a server binary other than the debug build
+(`run.ts --release` builds and runs the release one). CI runs the suite in
+UTC and in America/Los_Angeles.
 
-Until the Rust backend exists (PR 2), `run.ts` runs the Bun target only and
-skips the compare step: with no `Cargo.toml` and no Rust binary present,
-`--target both` (the default) becomes `--target bun` with a note, and
-`--target rust` exits 2. The CI `conformance` job gates its cargo steps the
-same way. This gate is temporary; do not weaken the job permanently.
+## How answers are checked
 
-One test is expected to fail on Bun and pass on Rust: the issue #97 test
-(`clips.test.ts`, concurrent same-label replaces), which pins a Bun bug the
-Rust server fixes with `SELECT ... FOR UPDATE`. `run.ts` tolerates exactly
-that Bun failure (and no other): a Bun run whose only failing test is the
-#97 one does not fail the run, so the CI `conformance` job stays green.
+Three checks, each failing the test that made the request:
 
-`compare-databases.ts` compares what two databases hold, table by table, for
-checking the servers against each other on copies of real data.
+1. **The test's assertions.** A test asserts the answers it is about
+   whole (status and body, with `toEqual`), what the server stored, and
+   what it asked its upstreams (see "Writing tests").
+2. **The header policy.** The client checks every answer's headers against
+   the server's header policy (`harness/header-policy.ts`; see "The header
+   policy"), so no test has to assert `Content-Type` or `Cache-Control`
+   to catch one going missing.
+3. **Strict fakes.** Every fake checks every request the server sends it
+   the way the real service does, and records one the service would refuse
+   as a contract violation (see "The fakes check every request").
+
+Until December 2026 the suite also compared every exchange with committed
+transcript fixtures (`conformance/fixtures/`, one per test file). They were
+replaced by checks 2 and 3: on a sample of mutations to the server's
+answers and calls, the assertions alone caught 38 of 40 removed response
+fields, 5 of 12 removed headers and 14 of 16 broken outbound calls, where
+the fixtures caught all of them; with the header policy and strict fakes
+the suite catches every sampled header and outbound mutation, and the two
+fields are now asserted (`admin-sources.test.ts`, "row shape"). The
+fixtures had to be rewritten and reviewed for every intended change, and
+needed normalization of every generated value and date to compare at all.
 
 ## How it works
 
 - **`harness/stack.ts`** — `startStack(options)` makes an empty database,
   runs `dbmate migrate` against it, starts the fakes, and starts the server
-  named by `CONFORMANCE_TARGET` (`bun` or `rust`) on a free port. It returns
+  on a free port. It returns
   a `Stack`: clients (`stack.anonymous()`, `stack.pipeline()`), the database
   (`stack.db`), the fakes (`stack.upstream`), the server's log (`stack.logs`,
   `stack.waitForLog`, `stack.logCount`), and `stack.restart()` (re-runs
   startup retention, resets in-memory rate limits). A file starts one stack
   in `beforeAll` and stops it in `afterAll`; a file that needs other settings
   (admin sign-in on, the ingest poller on) starts its own with `admin` /
-  `ingestIntervalMs` / `beforeStart` / `env`. The Bun target runs the built
-  bundle (`bun run build` first, done by `run.ts`), not source — static
-  serving needs the built client.
-- **`harness/upstreams/hub.ts`** — the servers call their upstreams at fixed
-  `https://` hosts. Each is started with `HTTPS_PROXY` pointing at a local
-  proxy that hands every connection to one TLS server holding a throwaway
-  certificate the servers are told to trust (`harness/certs.ts`). Fakes
+  `ingestIntervalMs` / `beforeStart` / `env`. Static serving needs the
+  built client (`bun run build-client`, done by `run.ts`).
+- **`harness/upstreams/hub.ts`** — the server calls its upstreams at fixed
+  `https://` hosts. Each server is started with `HTTPS_PROXY` pointing at a
+  local proxy that hands every connection to one TLS server holding a
+  throwaway certificate the server is told to trust (`harness/certs.ts`). Fakes
   register handlers per host with `hub.on(host, handler)`; every call is
-  logged in `hub.requests` (`hub.seen(host, pathPrefix?)`).
+  logged in `hub.requests` (`hub.seen(host, pathPrefix?)`). It also holds
+  the contract violations the fakes record (see "The fakes check every
+  request").
 - **`harness/upstreams/apple.ts`** (`FakeApple`) — Sign in with Apple:
   RS256 JWKS (`kid k1`, `addKey()` for rotation), single-use codes, identity
   tokens (the farm must never store the `email` / `is_private_email`
-  claims), notification payloads, and client-secret verification on every
-  token/revoke call (ES256 JWT: `kid = APPLE_KEY_ID`, `iss = APPLE_TEAM_ID`,
-  `sub = APP_BUNDLE_ID`, `aud = https://appleid.apple.com`, exp ≤ 5 min
-  after iat). `state.token` / `state.revoke` are replaceable handlers.
+  claims), notification payloads, and Apple's contract on every token and
+  revoke call. `state.token` / `state.revoke` are replaceable handlers,
+  asked only once a request keeps the contract.
 - **`harness/upstreams/r2.ts`** (`FakeR2`) — one shared in-memory store,
   served two ways: the virtual host the presigned URLs use and the path host
-  the ingest store's header-signed requests use (SigV4 verified on both).
+  the ingest store's header-signed requests use (S3's contract, SigV4
+  included, checked on both).
   A plain-HTTP local endpoint (`localOrigin`, `localUrl()`) lets tests PUT
   and GET through presigned URLs. Hooks: `failNext(operation, status)`
   (one-shot), `lieAboutLength(key, declaredBytes)` (streams that many zero
-  bytes with no Content-Length — see "Pinned Bun behaviours"),
+  bytes with no Content-Length — see "Pinned behaviours"),
   `gateGet(key)` (holds GETs until released).
 - **`harness/upstreams/auth.ts`** (`FakeAuth`) — the admin OIDC service:
   Ed25519 JWKS, discovery, authorize (code bound to `state` / `nonce` /
   PKCE), token (Basic auth, authorization-code and refresh-token grants),
   revocation, end-session, and security-event tokens (`event(type,
-  fields)`). `state` replaces role, `amr`, `auth_time` age, and the
-  token/revoke handlers; `setUnreachable(bool)` stops the listener.
+  fields)`), with the real service's contract on every endpoint. `state`
+  replaces role, `amr`, `auth_time` age, and the token/revoke handlers;
+  `setUnreachable(bool)` stops the listener.
 - **`harness/client.ts`** — an HTTP client that keeps cookies like a browser
   tab and never follows redirects. Paths are under `/api` unless written
   with a leading `//`. It carries a bearer token as well as cookies
-  (`withBearer()`, `fresh()` clears both).
+  (`withBearer()`, `fresh()` clears both). It checks every answer against
+  the header policy (below) and throws on one that breaks it.
+- **`harness/header-policy.ts`** — the server's response-header policy (see
+  "The header policy").
 - **`harness/postgres.ts`** — `stack.db.query/one/insert/rows` on the
   server's own database: seed what no endpoint creates, assert what a
   request stored. BIGINT columns come back as strings, TIMESTAMPTZ as
   `Date`.
-- **`harness/transcript.ts` and `compare.ts`** — every exchange, and every
-  upstream call, is recorded per target. After both targets ran, `compare.ts`
-  diffs the two transcripts with generated values (ids, timestamps, tokens,
-  Amz dates) masked. The test code being identical, any difference is a
-  difference between the servers, including in fields no assertion looked
-  at.
 - **`harness/tkp1.ts`** — TKP1 fixtures, reimplemented from
-  `docs/POSE_FORMAT.md` and `src/ingest/tkp1-codec.ts` (not imported from
-  `src/`): `encodeStagedTkp1` (gzip), `decodeTkp1`, `makeFrame`,
+  `docs/POSE_FORMAT.md` (not imported from `src/`): `encodeStagedTkp1`
+  (gzip), `decodeTkp1`, `makeFrame`,
   `GAP_FRAME`, `sha256Hex`. The canonical gzip is the farm's own blocked
   framing, so fixtures are staged blobs, never canonical ones.
 - **`harness/apple.ts`, `harness/admin.ts`, `harness/seed/*`** — the
@@ -123,48 +133,153 @@ today's date — compute dates from `new Date()` with local-time methods.
   `X-Forwarded-For` address per call unless the test is probing the bucket
   itself. Give requests that touch a rate limit their own address via
   `nextAddress()`; limits are per address and live for the server process.
-- Mark an exchange whose answer is inherently different per run with
-  `noCompare: true` so the transcript diff skips it; say why in a comment.
-- Wrap a request whose upstream calls the Bun server starts at once, and
-  which reach the upstream in no fixed order there, in
-  `stack.upstream.hub.unordered(() => …)`: the diff then compares the calls
-  that arrived meanwhile as a set, per host. Use it only where the Bun
-  server's own order is racy, and say why in a comment.
-- The ingest poller's background calls are timing-dependent, so the
-  comparison (`conformance/compare.ts`) excludes them and compares the work
-  they trigger instead: the empty `GET /<bucket>?list-type=2&…&prefix=staging%2F`
-  LISTs (how many ticks fire depends on wall-clock time) and consecutive
-  duplicate GETs of the same staged blob (the poller re-attempts a blob
-  that failed ingest on every tick until the test deletes it, and Bun
-  reads a staged blob twice per ingest — once to canonicalize for the
-  digest, once for the PUT body — where the Rust worker reads it once).
-  A LIST with
-  a different query, a blob the poller never attempts, and a re-ingest's
-  second GET (separated from the first by its PUT + DELETE) are all still
-  compared, so a broken poller is still caught.
+- Where the order of concurrent requests is racy, assert on the outcome
+  (the set of answers, what was stored), not on which request won; say so
+  in a comment.
 - Wait for background effects with `stack.waitFor(() => …)` or
   `stack.waitForLog(…)`, never with a fixed sleep. The one exception is the
   single refill wait in `ratelimit.test.ts`, which waits on a token
   refilling (about a second) through `waitFor`, not a sleep.
-- Write the test against the Bun server first: it is the reference. Then run
-  it against Rust, then run both through `conformance/run.ts` and bring the
-  transcript diff to zero.
+- A new route's tests assert its whole bodies, success and error, so a
+  field the server stops sending (or starts sending) fails a test. A new
+  header is a rule in the header policy; a new outbound call is rules in
+  its fake (see the two sections below).
 
-## Pinned Bun behaviours
+## The header policy
 
-The Bun server is the reference, so where it does something that looks like
-a bug, the suite pins what it does and the Rust server copies it. Each test
-that pins one says so in a comment above it. Fixing one means changing both
-servers and that test together.
+`harness/header-policy.ts` holds the headers the server must send, read off
+the code that sets them: `Content-Type` by kind of answer (the JSON of
+every route and error, a static file's type by extension, none on an empty
+answer, a redirect or the bare 413), `Cache-Control` and `ETag` on the
+routes that set them, `WWW-Authenticate` on a 401, `Retry-After` on a 429,
+`Location` on a redirect, the admin sign-in's cookies (`__Host-` names,
+`Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age`) and nothing else that
+sets a cookie. Each header it manages is checked on every answer the client
+receives, both ways: present with the right value where a rule applies,
+absent everywhere else. A violation throws from the client call, and the
+global `afterEach` in `harness/preload.ts` fails the test even where it
+caught that error.
+
+- **A new header, or a header on a new route**: add the rule to `KINDS`
+  (what kind of answer it is) or `RULES` (what a route or status adds),
+  naming the server code that sets it. Any header that is neither managed
+  nor one of the `TRANSPORT` headers hyper adds on its own (`date`, framing
+  and connection management) fails the check, so a header added without a
+  rule fails the suite.
+- **Where the server departs from its own contract** (the design doc or the
+  HTTP RFCs): an entry in `SERVER_GAPS`, with the code and the document it
+  departs from. Fixing the server means deleting the entry.
+- **A test that reads an answer with raw `fetch`** (a stream it reads
+  itself, as the pose download tests do, a server started outside a stack,
+  as in `boot.test.ts`, or `http.test.ts`'s HEAD request, whose headers
+  describe a body it does not send) runs the same check with
+  `enforceHeaderPolicyOnResponse`. `static.test.ts` writes some requests to a
+  socket, to keep `..` and `%2f` as written, and runs `enforceHeaderPolicy`
+  on the answers it parses. No answer from the server goes unchecked.
+- **A test that checks an exception on purpose** passes
+  `headerPolicyException: "<why>"` with that one request. Keep these rare.
+
+## The fakes check every request
+
+Each fake checks every request the server sends it the way the real service
+does, before any answer a test set: the credentials, the method, the
+content type, the parameters the service requires, and what it requires of
+their values. A request that breaks a rule gets the real service's error
+answer, so the server's handling of it runs as it would in production, and
+is recorded on the hub as a contract violation. A violation nobody claimed
+fails the test it happened in (the global `afterEach` in
+`harness/preload.ts`), or the stack's `stop()` when it came after the
+file's last test. A call no fake models (a host or path nobody registered,
+a method a fake does not serve) is a violation too.
+
+The rules, each with the service's answer:
+
+- **Apple** (`apple.ts`, from Apple's "Generate and validate tokens",
+  "Revoke tokens" and "Creating a client secret"; errors are 400
+  `{"error": …}`): token and revoke take
+  `application/x-www-form-urlencoded` (`invalid_request`); `client_id` is
+  required (`invalid_request`) and is the app's identifier
+  (`invalid_client`); `client_secret` is required (`invalid_request`) and
+  is an ES256 JWT signed with the registered key, `kid` that key,
+  `iss` the team, `aud` `https://appleid.apple.com`, `sub` the
+  `client_id`, not expired and living at most six months
+  (`invalid_client`). Token: `grant_type` is required
+  (`invalid_request`), `authorization_code` needs `code` and
+  `refresh_token` needs `refresh_token` (`invalid_request`), any other
+  grant is `unsupported_grant_type`. Revoke: `token` is required
+  (`invalid_request`); `token_type_hint`, when sent, is `refresh_token`
+  or `access_token` (`unsupported_token_type`). The farm's own 5-minute
+  secret lifetime is asserted in `auth-apple.test.ts`, not by the fake.
+- **The admin auth service** (`auth.ts`, from the auth repository's
+  `src/oauth.rs`, `src/clients.rs`, `src/http.rs`; errors are
+  `{"error", "error_description"}`): each endpoint takes one method (405)
+  and an unknown path is 404. Authorize: a registered `client_id` and the
+  `redirect_uri` the farm was started with (a 400 error page otherwise),
+  then `response_type=code`, a `state` of at most 1024 characters, a
+  43-character `code_challenge` with `code_challenge_method=S256`, a
+  `nonce` with the `openid` scope, `prompt` `none` or `login` and a
+  whole-number `max_age` when sent (each sent back to the redirect URI as
+  `error=…`). Token and revoke: a form body (415), HTTP Basic with the
+  farm's client id and secret, form-encoded (401 `invalid_client`, with
+  `WWW-Authenticate: Basic realm="auth"` when a header was sent), a form
+  `client_id`, when sent, matching it, and no parameter it reads
+  repeated. Token: `authorization_code` needs `code`, `redirect_uri` and a
+  43–128 character `code_verifier`; for a code the fake issued the
+  `redirect_uri` must be the authorized one and the verifier must hash to
+  the challenge (`invalid_grant`); `refresh_token` needs
+  `refresh_token`; any other grant is `unsupported_grant_type`. Revoke:
+  `token` is required.
+- **R2** (`r2.ts`, S3's API, which R2 answers with S3's error documents):
+  presigned (virtual-host) requests carry every `X-Amz-*` query parameter
+  (`AuthorizationQueryParametersError`; none at all is an anonymous
+  `AccessDenied`), `AWS4-HMAC-SHA256`, a credential of the bucket's key
+  (`InvalidAccessKeyId`) whose scope names the request's date, R2's region
+  and `s3`, an `X-Amz-Expires` of 1 to 604800 that has not passed
+  (`AccessDenied` "Request has expired"), `host` signed, and the
+  signature (`SignatureDoesNotMatch`). Header-signed (path-style) requests
+  carry `Authorization` (`AccessDenied` without it), `x-amz-date` within
+  15 minutes of now (`RequestTimeTooSkewed`), `x-amz-content-sha256`
+  (`InvalidRequest`) equal to the body's SHA-256
+  (`XAmzContentSHA256Mismatch`), `host` and every `x-amz-*` header signed
+  (`AccessDenied`), and the signature; a PUT carries a `Content-Length`
+  that matches the body (`MissingContentLength`, `IncompleteBody`) and a
+  matching `x-amz-checksum-sha256` when it sends one (`BadDigest`); the
+  bucket is the farm's (`NoSuchBucket`); a list is ListObjectsV2 with a
+  whole-number `max-keys`.
+
+The local endpoint the tests upload and download through stands in for the
+app, not the server, and checks nothing.
+
+- **A new outbound call, or a new parameter of one**: add the service's
+  rule to that fake's contract check, from the service's documentation or
+  code, with its real error answer, before the call's first test. A rule
+  the fake makes up passes a server that the real service would refuse, or
+  the reverse.
+- **A test that makes the server break a contract on purpose** claims the
+  violation with `stack.upstream.hub.takeViolations(match?)`, which
+  returns what it took, and asserts on it.
+- **An answer a test sets** (`state.token`, `state.revoke`, `failNext`)
+  only runs for a request that kept the contract: it changes what the
+  service answers, not what it accepts. A handler a test registers with
+  `hub.on` runs before the fake's and checks nothing of its own; give it
+  the fake's rules for what it answers.
+
+## Pinned behaviours
+
+Where the server does something that looks like a bug, the suite pins what
+it does: clients already see it. Each test that pins one says so in a
+comment above it and asserts the answer. Fixing one means changing the
+server and that test together. The header policy's `SERVER_GAPS` are the
+same for headers.
 
 | Behaviour | Pinned in |
 |---|---|
-| Bun normalizes `..` and `%2e%2e` segments in the request target before the handler sees them, so `/../package.json` answers like `/package.json` (the SPA shell). Encoded-slash (`/..%2f…`) and NUL (`/..%00…`) escapes do reach the handler and answer 404. The escape paths are probed with a raw TCP socket because `fetch` normalizes them first. | `static.test.ts` |
-| `Bun.serve` rewrites a stream `Response`'s `Content-Length` to the actual body length, so a fake cannot lie about a blob's length through a header. `FakeR2.lieAboutLength` instead streams the declared number of zero bytes with no Content-Length, and the farm's counted-bytes cap rejects past 64 MiB. The declared-length header-check branch is unit-level only. | `clips.test.ts`, `admin-sources.test.ts` |
-| A body over 1 MiB on a 1 MiB route never reaches the handler: `Bun.serve`'s `maxRequestBodySize` is the largest route cap (1 MiB), so the answer is a bare 413 — empty body, `connection: close` — not the route's 422 `BodyTooLargeError`. The 422 only fires for routes whose cap sits below 1 MiB (sources 64 KiB, models 128 KiB). | `http.test.ts`, `clips.test.ts`, `quarantine.test.ts` |
-| On `GET /api/admin/sources/:id/pose` the cap is raised by the response stream, not by `getStream`: the handler has already answered 200 and the body read fails after at most one chunk past 64 MiB. | `admin-sources.test.ts` |
+| The server normalizes `..` and `%2e%2e` segments in the request target before the handler sees them, so `/../package.json` answers like `/package.json` (the SPA shell). Encoded-slash (`/..%2f…`) and NUL (`/..%00…`) escapes do reach the handler and answer 404. The escape paths are probed with a raw TCP socket because `fetch` normalizes them first. | `static.test.ts` |
+| `Bun.serve`, which the fakes run on, rewrites a stream `Response`'s `Content-Length` to the actual body length, so a fake cannot lie about a blob's length through a header. `FakeR2.lieAboutLength` instead streams the declared number of zero bytes with no Content-Length, and the farm's counted-bytes cap rejects past 64 MiB. The declared-length header-check branch is unit-level only. | `clips.test.ts`, `admin-sources.test.ts` |
+| A body over 1 MiB on a 1 MiB route never reaches the handler: the server reads every body under the largest route cap (1 MiB) first, so the answer is a bare 413 — empty body, `connection: close` — not the route's 422 `VALIDATION_ERROR`. The 422 only fires for routes whose cap sits below 1 MiB (sources 64 KiB, models 128 KiB). | `http.test.ts`, `clips.test.ts`, `quarantine.test.ts` |
+| On `GET /api/admin/sources/:id/pose` the cap is raised by the response stream, not by `get_stream`: the handler has already answered 200 and the body read fails after at most one chunk past 64 MiB. | `admin-sources.test.ts` |
 | The canonical gzip is the farm's own blocked framing (mtime 0, 64 KiB deflate blocks with `Z_SYNC_FLUSH`), not a plain `gzipSync` of the payload — so canonical bytes differ from the staged bytes even for a 10 Hz passthrough. What is identical is the decoded content. The canonical header keeps the source sample rate; the frames are the 10 Hz resample. | `ingest.test.ts` |
-| HEAD on a GET route is 404: the farm's router matches the method exactly; `Bun.serve` does not synthesize a HEAD answer from a GET route. | `http.test.ts` |
+| HEAD on a GET route is 404: the farm's router matches the method exactly and does not synthesize a HEAD answer from a GET route. | `http.test.ts` |
 | A wrong method on a known path is 404 in the API error shape, never 405. | `http.test.ts`, `health.test.ts` |
 
 ## Deviations from the design doc
@@ -173,23 +288,17 @@ Two places where the code, not `conformance-design.md`, is authoritative; the
 tests assert the code and the PR notes both.
 
 - **Model publish consumes every staged page for the version.**
-  `src/models.ts` deletes all `model_training_source_pages` for the version
+  The server deletes all `model_training_source_pages` for the version
   on publish, not only the pages whose `sha256` matches the published model
   as §5 says. Pinned in `models.test.ts`.
 - **Over-1MiB bodies answer 413, not 422.** The design's "clips body over
-  1 MiB → 422" does not hold for the Bun target (see the 413 row above).
+  1 MiB → 422" does not hold (see the 413 row above).
   Pinned in `http.test.ts`, `clips.test.ts`, `quarantine.test.ts`.
 
 ## Open questions (design §9)
 
-- The Amz-date mask in `compare.ts` is unverified until both targets exist
-  (PR 2): it must be checked against a real transcript pair.
 - The TKP1 fixtures are reimplemented from `POSE_FORMAT.md` plus the codec;
   cross-check them once against the farm's `decodeTkp1` in a one-off script,
   not a suite test.
 - The untrusted-peer `X-Forwarded-For` branch is untestable over HTTP
   (unit-test only).
-- The `GET /api/stats` midnight-UTC straddle can diff between parallel
-  targets; accepted on its own merits: the two targets run in parallel
-  with the window anchored at now, so a run straddling UTC midnight can
-  place a row on different days on each target.
