@@ -903,6 +903,48 @@ TABLE admin_sessions
   INDEX  admin_sessions_auth_sub_idx (auth_sub)
   INDEX  admin_sessions_expires_at_idx (expires_at)
   CHECK  admin_sessions_token_hash_hex: is_hex64(token_hash)
+
+TABLE source_poses
+  source_id     Text       REFERENCES sources(id) ON DELETE CASCADE
+  engine        Text
+    -- Alternate pose-engine run for side-by-side comparison in Pose Studio
+    -- (e.g. "movenet", "rtmpose-s+cal", "rtmo-s+cal").
+  r2_key        Text
+    -- Deterministic: "poses/<source_id>/<engine>.tkp1.gz".
+  sha256        Text
+  frame_count   Int
+  sample_rate   Float
+  created_at    Timestamp  DEFAULT now()
+  PRIMARY KEY (source_id, engine)
+  INDEX  source_poses_source_id_idx (source_id)
+  CHECK  source_poses_engine_check: is_trimmed_nonempty(engine) AND length(engine) <= 64
+  CHECK  source_poses_sha_hex: is_hex64(sha256)
+  CHECK  source_poses_frame_count_check: frame_count > 0
+
+TABLE source_eval_meta
+  source_id     Text       PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE
+  label_name    Text
+    -- Maintainer-only display / video filename for evaluation sources; absent on contributor sources.
+  eval_group    Text
+    -- Evaluation group for labels.json export (e.g. "camera-roll", "app-recording", "tripod").
+  updated_at    Timestamp  DEFAULT now()
+  CHECK  source_eval_meta_label_name_check: is_trimmed_nonempty(label_name) AND length(label_name) <= 256
+  CHECK  source_eval_meta_eval_group_check: is_trimmed_nonempty(eval_group) AND length(eval_group) <= 64
+
+TABLE eval_draft_clips
+  id            Uuid       PRIMARY KEY DEFAULT random_uuid()
+  source_id     Text       REFERENCES sources(id) ON DELETE CASCADE
+  start_frame   Int
+  end_frame     Int
+  names         List<Text> DEFAULT []
+  status        Text       DEFAULT 'draft'
+    -- 'draft' (auto-generated or unverified) or 'confirmed' (maintainer verified).
+    -- Separate from clips/labels so drafts never enter GET /api/labels/export.
+  updated_at    Timestamp  DEFAULT now()
+  INDEX  eval_draft_clips_source_id_idx (source_id)
+  CHECK  eval_draft_clips_start_frame_check: start_frame >= 0
+  CHECK  eval_draft_clips_frame_order: end_frame > start_frame
+  CHECK  eval_draft_clips_status_check: status IN ('draft', 'confirmed')
 ```
 
 `turnip-farm-server migrate` seeds the version-1 taxonomy rows (`SEED_TAXONOMY_V1`
@@ -2560,6 +2602,12 @@ is `422 VALIDATION_ERROR` with `details.field`. Response `200`:
       "quarantined": false,
       "clips": [
         {"id": "<uuid>", "start_frame": 120, "end_frame": 175, "names": ["cork", "gainer"]}
+      ],
+      "label_name": "IMG_7402.MOV",
+      "eval_group": "camera-roll",
+      "engines": ["movenet", "rtmpose-s+cal"],
+      "eval_clips": [
+        {"id": "<uuid>", "start_frame": 48, "end_frame": 81, "names": ["cork"], "status": "draft"}
       ]
     }
   ],
@@ -2572,8 +2620,12 @@ last ingest (§3; `null` before the first, and for sources ingested
 before the farm recorded the time); `ingested` says whether the
 canonical blob is stored (`sha256` set). `quarantined` is an open quarantine row.
 `clips` is ordered by window; `names` is the clip's distinct label
-names. Nothing here comes from `source_attribution` or names an
-account (§8).
+names. `label_name` and `eval_group` come from `source_eval_meta` (`null`
+for contributor sources); `engines` lists alternate pose-engine blobs in
+`source_poses` for side-by-side comparison; `eval_clips` lists maintainer
+draft/confirmed evaluation windows from `eval_draft_clips` (kept separate
+from `clips`/`labels` so drafts never enter `GET /api/labels/export`).
+Nothing here comes from `source_attribution` or names an account (§8).
 
 #### `PUT /api/admin/sources/:id/holdout`, `DELETE …` — set or clear the holdout flag (admin session)
 
@@ -2584,18 +2636,39 @@ source already has changes nothing. Same origin only (§7.1 "Admin").
 `404` for an unknown source.
 Response `200`: `{"source_id": "<id>", "holdout": true, "changed": true}`.
 
-#### `GET /api/admin/sources/:id/pose` — a source's pose blob (admin session)
+#### `GET /api/admin/sources/:id/pose?engine=` — a source's pose blob (admin session)
 
-The canonical `poses/<id>.tkp1.gz` bytes as stored, `Content-Type:
-application/gzip`, for the page's player to decode (POSE_FORMAT.md).
+The canonical `poses/<id>.tkp1.gz` bytes as stored (or, when `engine` is
+set, the `source_poses` blob `poses/<id>/<engine>.tkp1.gz` for that pose
+engine), `Content-Type: application/gzip`, for the page's player to
+decode (POSE_FORMAT.md).
 The farm streams the blob from R2 through to the browser rather than
 presigning a URL: a browser fetch of a presigned R2 URL needs a CORS rule
 on the bucket, which the app's downloads don't, and the farm already reads
 canonical blobs under the `MAX_CANONICAL_BLOB_BYTES` cap. `404` for an
-unknown source; `422 BLOB_MISSING` when the source isn't ingested yet
-or its blob is gone from R2; `422 BLOB_TOO_LARGE` when its declared size
-is over the cap. A blob that passes the cap without declaring its size is
-cut off mid-response.
+unknown source or unknown engine; `422 BLOB_MISSING` when the source
+isn't ingested yet or its blob is gone from R2; `422 BLOB_TOO_LARGE` when
+its declared size is over the cap. A blob that passes the cap without
+declaring its size is cut off mid-response.
+
+#### `PUT /api/admin/sources/:id/eval-clips` — replace a source's evaluation trick windows (admin session)
+
+Replaces the `eval_draft_clips` rows for a source in one transaction
+(and optionally updates `source_eval_meta` when `label_name` and
+`eval_group` are supplied). Same origin only (§7.1 "Admin"). Validates
+`0 <= start_frame < end_frame <= frame_count`, `status` in
+`("draft", "confirmed")`, and trimmed non-empty trick names (`<= 64`
+chars). `404` for an unknown source; `422 VALIDATION_ERROR` for invalid
+frames or names. Response `200`: `{"source_id": "<id>", "eval_clips": [...]}`.
+
+#### `GET /api/admin/labels-export?include_drafts=false|true` — export `labels.json` (admin session)
+
+Exports all sources with `source_eval_meta` in the `EvaluationManifest`
+`labels.json` format consumed by `TrickDetectionEvaluationTests` and
+`PoseModels/spike/report_spike.py`:
+`{"clips": [{"video": "<label_name>", "group": "<eval_group>", "tricks": [{"window": [start_s, end_s], "names": [...]}]}]}`.
+By default (`include_drafts=false`), only `confirmed` eval clips are
+included.
 
 #### `GET /api/admin/synonyms?min=` — synonym candidates (admin session)
 
